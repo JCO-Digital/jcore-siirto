@@ -150,6 +150,7 @@ final class Target_Controller extends Controller {
 			array(
 				'checks'      => Checks::target(),
 				'job'         => $job?->summary(),
+				'last'        => null === $job ? Job::previous() : null,
 				'log'         => Log::recent( 'target', 50 ),
 				'site'        => array(
 					'home'   => home_url(),

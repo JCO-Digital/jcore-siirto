@@ -75,6 +75,10 @@ final class Runner {
 
 		$job->state['source'] = $hello;
 
+		// Offer the choices of the last migration from the same site, so a
+		// migration can be repeated with a new key.
+		$job->state['previous'] = Job::previous( (string) ( $job->state['key']['url'] ?? '' ), $job->id );
+
 		// Count what each root holds before the administrator chooses, unless
 		// files can't be copied anyway.
 		$roots = (array) ( $hello['roots'] ?? array() );
