@@ -14,7 +14,13 @@ import { Fragment, useEffect, useRef, useState } from '@wordpress/element';
 import { __, _n, sprintf } from '@wordpress/i18n';
 import Notices from './Notices';
 import LogTable from './LogTable';
-import { formatBytes, formatDuration, rootLabels, rowsText } from '../utils';
+import {
+	formatBytes,
+	formatDate,
+	formatDuration,
+	rootLabels,
+	rowsText,
+} from '../utils';
 
 const PATH = '/jcore-siirto/v1/receive';
 
@@ -168,8 +174,9 @@ export default function ReceiveTab() {
 	);
 }
 
-function ConnectCard( { call, busy } ) {
+function ConnectCard( { data, call, busy } ) {
 	const [ key, setKey ] = useState( '' );
+	const last = data.last;
 
 	return (
 		<Card>
@@ -189,6 +196,23 @@ function ConnectCard( { call, busy } ) {
 						'jcore-siirto'
 					) }
 				</p>
+				{ last && (
+					<Notice
+						className="jcore-siirto-previous"
+						status="info"
+						isDismissible={ false }
+					>
+						{ sprintf(
+							/* translators: 1: source site URL, 2: date and time */
+							__(
+								'To repeat the migration from %1$s on %2$s, create a new key on that site and paste it here. The same files and options will be selected for you.',
+								'jcore-siirto'
+							),
+							last.source_url,
+							formatDate( last.created_at )
+						) }
+					</Notice>
+				) }
 				<TextareaControl
 					__nextHasNoMarginBottom
 					className="jcore-siirto-key"
@@ -251,7 +275,79 @@ function SourceFacts( { source } ) {
 	);
 }
 
-function OptionsCard( { data, job, call, busy } ) {
+function OptionsCard( props ) {
+	const previous = props.job.previous;
+	const [ usePrevious, setUsePrevious ] = useState( !! previous );
+
+	// Remount the form when switching, so every choice starts over.
+	return (
+		<OptionsForm
+			key={ usePrevious ? 'previous' : 'defaults' }
+			{ ...props }
+			previous={ usePrevious ? previous?.options : null }
+			notice={
+				previous && (
+					<Notice
+						className="jcore-siirto-previous"
+						status="info"
+						isDismissible={ false }
+					>
+						<p>
+							{ usePrevious
+								? sprintf(
+										/* translators: %s: date and time */
+										__(
+											'The choices from your previous migration from this site, on %s, are selected. Plugins, themes and folders that are new on the source are selected too, unless their whole group was left out last time.',
+											'jcore-siirto'
+										),
+										formatDate( previous.created_at )
+								  )
+								: __(
+										'The default choices are selected.',
+										'jcore-siirto'
+								  ) }
+						</p>
+						<Button
+							variant="link"
+							onClick={ () => setUsePrevious( ! usePrevious ) }
+						>
+							{ usePrevious
+								? __(
+										'Start from the defaults instead',
+										'jcore-siirto'
+								  )
+								: __(
+										'Use the previous choices',
+										'jcore-siirto'
+								  ) }
+						</Button>
+					</Notice>
+				)
+			}
+		/>
+	);
+}
+
+/**
+ * Which top-level names start ticked in a root.
+ *
+ * @param {string}      root     Root name.
+ * @param {string[]}    names    Names the scan found.
+ * @param {Object|null} previous Options of an earlier migration to repeat.
+ * @return {string[]} Ticked names.
+ */
+function initialSelection( root, names, previous ) {
+	if ( ! previous ) {
+		return OPT_IN_ROOTS.includes( root ) ? [] : names;
+	}
+	if ( ! ( previous.roots || [] ).includes( root ) ) {
+		return [];
+	}
+	const skipped = ( previous.skip || {} )[ root ] || [];
+	return names.filter( ( name ) => ! skipped.includes( name ) );
+}
+
+function OptionsForm( { data, job, call, busy, previous, notice } ) {
 	const source = job.source;
 	const labels = rootLabels();
 	const canFiles = data.checks.files;
@@ -261,9 +357,11 @@ function OptionsCard( { data, job, call, busy } ) {
 		Object.fromEntries(
 			available.map( ( root ) => [
 				root,
-				OPT_IN_ROOTS.includes( root )
-					? []
-					: ( entries[ root ] || [] ).map( ( entry ) => entry.name ),
+				initialSelection(
+					root,
+					( entries[ root ] || [] ).map( ( entry ) => entry.name ),
+					previous
+				),
 			] )
 		)
 	);
@@ -290,11 +388,19 @@ function OptionsCard( { data, job, call, busy } ) {
 		0
 	);
 	const [ database, setDatabase ] = useState(
-		data.checks.database && source.scopes.includes( 'database' )
+		data.checks.database &&
+			source.scopes.includes( 'database' ) &&
+			( ! previous || !! previous.database )
 	);
-	const [ skipExecutables, setSkipExecutables ] = useState( true );
-	const [ skipTransients, setSkipTransients ] = useState( true );
-	const [ exclude, setExclude ] = useState( '' );
+	const [ skipExecutables, setSkipExecutables ] = useState(
+		previous?.skip_executables ?? true
+	);
+	const [ skipTransients, setSkipTransients ] = useState(
+		previous?.skip_transients ?? true
+	);
+	const [ exclude, setExclude ] = useState( () =>
+		( previous?.exclude || [] ).join( '\n' )
+	);
 
 	return (
 		<Card>
@@ -302,6 +408,7 @@ function OptionsCard( { data, job, call, busy } ) {
 				<h2>{ __( 'Choose what to migrate', 'jcore-siirto' ) }</h2>
 			</CardHeader>
 			<CardBody>
+				{ notice }
 				<SourceFacts source={ source } />
 
 				{ source.wp !== data.wp_version && (
