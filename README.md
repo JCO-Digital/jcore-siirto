@@ -73,6 +73,11 @@ is made by an administrator of that site.
    database into tables named `jt<tag>_<table>`, rewriting URLs, paths and prefix-dependent
    keys (`wp_user_roles`, `wp_capabilities`…) as rows arrive. The browser drives this with
    short `step` requests, so no long request or WP-Cron is needed and closing the tab pauses it.
+   With **Reuse files this site already has** (on by default), a listed file whose live copy
+   on the target has the same size and modification time is hard-linked into staging instead
+   of downloaded. Copies keep the source's modification times, so migrating the same site a
+   second time only downloads what changed. Roots on another disk than staging are always
+   downloaded; staging never writes into an existing file, so a link can't alter the live one.
 4. Nothing live has changed yet. The administrator types the site's host name and their
    password to **finalize**: staged top-level entries are `rename()`d into place (what they
    replace is moved aside) and the tables are swapped with one atomic `RENAME TABLE`

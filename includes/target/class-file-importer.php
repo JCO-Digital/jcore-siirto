@@ -7,6 +7,7 @@
 
 namespace Jcore\Siirto\Target;
 
+use Jcore\Siirto\Log;
 use Jcore\Siirto\Roots;
 use Jcore\Siirto\Source\Server;
 
@@ -136,10 +137,11 @@ final class File_Importer {
 			)
 		);
 
-		$options  = $this->job->state['options'];
-		$patterns = $options['exclude'] ?? array();
-		$staging  = (string) $this->job->staging_dir();
-		$items    = array();
+		$options    = $this->job->state['options'];
+		$patterns   = $options['exclude'] ?? array();
+		$staging    = (string) $this->job->staging_dir();
+		$items      = array();
+		$reuse_base = $this->reuse_base( $files, $root, $staging );
 
 		foreach ( (array) ( $page['files'] ?? array() ) as $entry ) {
 			$rel  = (string) ( $entry[0] ?? '' );
@@ -174,7 +176,13 @@ final class File_Importer {
 				continue;
 			}
 
-			$items[] = array( $rel, max( 0, $size ), (int) ( $entry[2] ?? 0 ) );
+			$mtime = (int) ( $entry[2] ?? 0 );
+
+			if ( null !== $reuse_base && $this->reuse( $root, $rel, $size, $mtime, $reuse_base, $staging ) ) {
+				continue;
+			}
+
+			$items[] = array( $rel, max( 0, $size ), $mtime );
 		}
 
 		foreach ( (array) ( $page['skipped'] ?? array() ) as $skipped ) {
@@ -295,6 +303,83 @@ final class File_Importer {
 				break;
 			}
 		}
+	}
+
+	/**
+	 * Where to look for live files that can be reused in a root, or null if
+	 * files aren't reused there.
+	 *
+	 * Reusing needs hard links, which only work within one file system. A
+	 * root on another mount than the staging directory is downloaded in full,
+	 * as copying it locally could take longer than a step may run.
+	 *
+	 * @param array<string, mixed> $files   File state.
+	 * @param string               $root    Root.
+	 * @param string               $staging Staging directory.
+	 *
+	 * @return string|null
+	 */
+	private function reuse_base( array &$files, string $root, string $staging ): ?string {
+		if ( empty( $this->job->state['options']['reuse_files'] ) ) {
+			return null;
+		}
+
+		$base = Roots::dir( $root );
+		if ( null === $base ) {
+			return null;
+		}
+
+		if ( ! isset( $files['reuse'][ $root ] ) ) {
+			$here  = stat( $base );
+			$there = stat( $staging );
+			$same  = false !== $here && false !== $there && $here['dev'] === $there['dev'];
+
+			$files['reuse'][ $root ] = $same;
+			if ( ! $same ) {
+				Log::add( 'target', 'reuse_unavailable', 'Files in ' . $root . ' are on another disk than the staging directory, so all of them are downloaded.' );
+			}
+		}
+
+		return $files['reuse'][ $root ] ? $base : null;
+	}
+
+	/**
+	 * Stages a file from the live site if it is the same as the source's:
+	 * same size and same modification time. Migrations keep the source's
+	 * modification times, so files copied by an earlier migration match.
+	 *
+	 * @param string $root    Root.
+	 * @param string $rel     Path relative to the root.
+	 * @param int    $size    Size on the source.
+	 * @param int    $mtime   Modification time on the source.
+	 * @param string $base    The root's live directory.
+	 * @param string $staging Staging directory.
+	 *
+	 * @return bool Whether the file was staged and needs no download.
+	 */
+	private function reuse( string $root, string $rel, int $size, int $mtime, string $base, string $staging ): bool {
+		if ( $mtime <= 0 ) {
+			return false;
+		}
+
+		$live = Roots::resolve( $root, $rel, $base );
+		if ( null === $live ) {
+			return false;
+		}
+
+		$stat = stat( $live );
+		if ( false === $stat || ! is_file( $live ) || $stat['size'] !== $size || $stat['mtime'] !== $mtime ) {
+			return false;
+		}
+
+		if ( ! Staging::link( $staging, $root, $rel, $live ) ) {
+			return false;
+		}
+
+		$this->job->count( 'files_reused' );
+		$this->job->count( 'bytes_reused', $size );
+
+		return true;
 	}
 
 	/**

@@ -169,7 +169,7 @@ final class Runner {
 	 *
 	 * @param Job                  $job     A connected job.
 	 * @param array<string, mixed> $options `roots`, `skip` (top-level names per root), `database`,
-	 *                                      `skip_executables`, `skip_transients`, `exclude`.
+	 *                                      `skip_executables`, `skip_transients`, `reuse_files`, `exclude`.
 	 *
 	 * @return void
 	 *
@@ -215,6 +215,7 @@ final class Runner {
 			'database'         => $db,
 			'skip_executables' => ! empty( $options['skip_executables'] ),
 			'skip_transients'  => ! empty( $options['skip_transients'] ),
+			'reuse_files'      => ! empty( $options['reuse_files'] ),
 			'exclude'          => $exclude, // phpcs:ignore WordPressVIPMinimum.Performance.WPQueryParams.PostNotIn_exclude -- File patterns, not a query argument.
 		);
 		$job->state['target']  = array(
