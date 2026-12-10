@@ -45,6 +45,7 @@ export default function ReceiveTab() {
 	const [ busy, setBusy ] = useState( false );
 	const [ paused, setPaused ] = useState( false );
 	const [ loggedOut, setLoggedOut ] = useState( false );
+	const [ offline, setOffline ] = useState( 0 );
 	const mounted = useRef( true );
 
 	const call = ( action, body = {} ) => {
@@ -89,13 +90,33 @@ export default function ReceiveTab() {
 		if ( ! loopAction || paused || error ) {
 			return;
 		}
+		// A request that never reached the server, as when the computer
+		// sleeps or the network drops, is retried with growing waits instead
+		// of stopping the migration. The server keeps the progress.
+		const delay = offline
+			? Math.min( 60000, 2000 * 2 ** ( offline - 1 ) )
+			: 50;
 		const timer = setTimeout( () => {
 			apiFetch( { path: `${ PATH }/${ loopAction }`, method: 'POST' } )
-				.then( ( result ) => mounted.current && setData( result ) )
-				.catch( ( e ) => mounted.current && setError( e.message ) );
-		}, 50 );
+				.then( ( result ) => {
+					if ( mounted.current ) {
+						setOffline( 0 );
+						setData( result );
+					}
+				} )
+				.catch( ( e ) => {
+					if ( ! mounted.current ) {
+						return;
+					}
+					if ( e?.code === 'fetch_error' ) {
+						setOffline( ( n ) => n + 1 );
+					} else {
+						setError( e.message );
+					}
+				} );
+		}, delay );
 		return () => clearTimeout( timer );
-	}, [ data, loopAction, paused, error ] );
+	}, [ data, loopAction, paused, error, offline ] );
 
 	if ( loggedOut ) {
 		return <Finished data={ data } />;
@@ -125,6 +146,7 @@ export default function ReceiveTab() {
 		body = (
 			<ProgressCard
 				{ ...common }
+				offline={ offline > 0 }
 				paused={ paused }
 				setPaused={ setPaused }
 			/>
@@ -822,7 +844,7 @@ function Stats( { job } ) {
 	);
 }
 
-function ProgressCard( { job, call, busy, paused, setPaused } ) {
+function ProgressCard( { job, call, busy, offline, paused, setPaused } ) {
 	const cleaning = job.status === 'cleaning';
 	const progress = job.progress || {};
 
@@ -864,6 +886,14 @@ function ProgressCard( { job, call, busy, paused, setPaused } ) {
 							<p>
 								<code>{ job.current }</code>
 							</p>
+						) }
+						{ offline && (
+							<Notice status="warning" isDismissible={ false }>
+								{ __(
+									'Lost the connection to this site. Retrying…',
+									'jcore-siirto'
+								) }
+							</Notice>
 						) }
 						{ job.error && (
 							<Notice status="warning" isDismissible={ false }>
@@ -916,6 +946,8 @@ function ProgressCard( { job, call, busy, paused, setPaused } ) {
 }
 
 function FailedCard( { job, call, busy } ) {
+	const [ key, setKey ] = useState( '' );
+
 	return (
 		<Card>
 			<CardHeader>
@@ -950,6 +982,41 @@ function FailedCard( { job, call, busy } ) {
 							'Cancel and delete copied data',
 							'jcore-siirto'
 						) }
+					</Button>
+				</div>
+				<h3>{ __( 'Continue with a new key', 'jcore-siirto' ) }</h3>
+				<p>
+					{ sprintf(
+						/* translators: %s: source site URL */
+						__(
+							'If the key has expired or was revoked, create a new key on %s with the same choices and paste it here. Copying continues where it stopped.',
+							'jcore-siirto'
+						),
+						job.source_url
+					) }
+				</p>
+				<TextareaControl
+					__nextHasNoMarginBottom
+					className="jcore-siirto-key"
+					label={ __( 'New migration key', 'jcore-siirto' ) }
+					value={ key }
+					rows={ 4 }
+					autoComplete="off"
+					spellCheck={ false }
+					onChange={ setKey }
+				/>
+				<div className="jcore-siirto-actions">
+					<Button
+						variant="secondary"
+						isBusy={ busy }
+						disabled={ busy || ! key.trim() }
+						onClick={ () =>
+							call( 'rekey', { key: key.trim() } )
+								.then( () => setKey( '' ) )
+								.catch( () => {} )
+						}
+					>
+						{ __( 'Continue with this key', 'jcore-siirto' ) }
 					</Button>
 				</div>
 			</CardBody>

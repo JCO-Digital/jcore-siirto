@@ -107,6 +107,23 @@ final class Target_Controller extends Controller {
 			)
 		);
 
+		register_rest_route(
+			$this->namespace,
+			$base . '/rekey',
+			array(
+				$this->route(
+					\WP_REST_Server::CREATABLE,
+					'rekey',
+					array(
+						'key' => array(
+							'type'     => 'string',
+							'required' => true,
+						),
+					)
+				),
+			)
+		);
+
 		foreach ( array( 'step', 'resume', 'cleanup' ) as $action ) {
 			register_rest_route( $this->namespace, $base . '/' . $action, array( $this->route( \WP_REST_Server::CREATABLE, $action ) ) );
 		}
@@ -286,6 +303,56 @@ final class Target_Controller extends Controller {
 		$job->error            = '';
 		$job->state['retries'] = 0;
 		$job->save();
+
+		return $this->get_status();
+	}
+
+	/**
+	 * POST /receive/rekey — continues the open migration with a new key from
+	 * the same source, after the old one expired or was revoked.
+	 *
+	 * @param \WP_REST_Request $request Request.
+	 *
+	 * @return \WP_REST_Response|\WP_Error
+	 */
+	public function rekey( \WP_REST_Request $request ) {
+		$job = Job::current();
+		if ( null === $job || ! ( 'connected' === $job->status || ( 'failed' === $job->status && ! isset( $job->state['finalize'] ) ) ) ) {
+			return $this->error( __( 'There is no stopped migration to continue.', 'jcore-siirto' ), 409 );
+		}
+
+		$key = Crypto::decode_key( (string) $request['key'] );
+		if ( null === $key ) {
+			return $this->error( __( 'That is not a valid migration key. Copy the whole key from the source site.', 'jcore-siirto' ) );
+		}
+
+		if ( ! Client::url_allowed( $key['url'] ) ) {
+			return $this->error( __( 'The source site must use HTTPS.', 'jcore-siirto' ) );
+		}
+
+		if ( \Jcore\Siirto\Source\Keys::issued_here( $key['id'] ) ) {
+			return $this->error( __( 'This key belongs to this site. Paste it into the site you are migrating to.', 'jcore-siirto' ) );
+		}
+
+		if ( ! Runner::lock() ) {
+			return $this->error( __( 'The migration is busy in another tab. Try again in a moment.', 'jcore-siirto' ), 409 );
+		}
+
+		try {
+			Runner::rekey( $job, $key );
+		} catch ( \RuntimeException $e ) {
+			Runner::unlock();
+
+			return $this->error( $e->getMessage() );
+		}
+
+		if ( 'failed' === $job->status ) {
+			$job->status           = (string) ( $job->state['resume_status'] ?? 'running' );
+			$job->state['retries'] = 0;
+		}
+		$job->error = '';
+		$job->save();
+		Runner::unlock();
 
 		return $this->get_status();
 	}

@@ -96,6 +96,53 @@ final class Runner {
 	}
 
 	/**
+	 * Continues a job with a new key from the same source.
+	 *
+	 * Keys are short-lived on purpose, and a long copy that was paused or
+	 * interrupted can outlive its key. The new key must come from the site
+	 * the job was copying from and allow what is left to copy. The old key is
+	 * put back if the source can't be reached with the new one.
+	 *
+	 * @param Job                                            $job A connected or failed job.
+	 * @param array{url: string, id: string, secret: string} $key Decoded key.
+	 *
+	 * @return void
+	 *
+	 * @throws \RuntimeException If the key is for another site or doesn't allow enough.
+	 */
+	public static function rekey( Job $job, array $key ): void {
+		if ( ! $job->same_source( $key['url'] ) ) {
+			throw new \RuntimeException( esc_html__( 'This key is for a different site than the one this migration copies from.', 'jcore-siirto' ) );
+		}
+
+		$source = (array) ( $job->state['source'] ?? array() );
+		$old    = $job->state['key'];
+		$job->replace_key( $key );
+
+		try {
+			$hello = ( new Client( $job ) )->json( 'hello' );
+
+			if ( ( $hello['home'] ?? null ) !== ( $source['home'] ?? null ) || ( $hello['prefix'] ?? null ) !== ( $source['prefix'] ?? null ) ) {
+				throw new \RuntimeException( esc_html__( 'The source site has changed since this migration started. Cancel it and start a new one.', 'jcore-siirto' ) );
+			}
+
+			$options = $job->state['options'] ?? null;
+			$needed  = is_array( $options )
+				? array_merge( array() !== ( $options['roots'] ?? array() ) ? array( 'files' ) : array(), ! empty( $options['database'] ) ? array( 'database' ) : array() )
+				: (array) ( $source['scopes'] ?? array() );
+
+			if ( array() !== array_diff( $needed, (array) ( $hello['scopes'] ?? array() ) ) ) {
+				throw new \RuntimeException( esc_html__( 'The new key does not allow everything this migration copies. Create one with the same choices as before.', 'jcore-siirto' ) );
+			}
+		} catch ( \RuntimeException $e ) {
+			$job->state['key'] = $old;
+			throw $e;
+		}
+
+		Log::add( 'target', 'rekeyed', 'Continuing with a new key from ' . $key['url'] );
+	}
+
+	/**
 	 * Starts copying with the administrator's choices.
 	 *
 	 * @param Job                  $job     A connected job.
