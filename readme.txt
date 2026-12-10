@@ -4,7 +4,7 @@ Tags: jcore
 Requires at least: 6.7
 Tested up to: 7.2
 Requires PHP: 8.2
-Stable tag: 0.3.2
+Stable tag: 0.4.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -47,6 +47,13 @@ The readable source of the built assets is published at https://github.com/JCO-D
 3. Go to Tools → Site migration.
 
 == Changelog ==
+
+= 0.4.0 (2026-12-10) =
+
+* Feature: transfer - encrypt with AES-256-GCM when sodium is missing, size reads to the connection
+* Feature: target - offer the previous migration's choices when repeating a migration
+* Fix: plugin-check - declare tested up to WordPress 7.2
+* Fix: target - drop server-specific table options when recreating tables
 
 = 0.3.2 (2026-11-16) =
 
