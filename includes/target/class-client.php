@@ -28,6 +28,11 @@ final class Client {
 	}
 
 	/**
+	 * Seconds a request may take.
+	 */
+	private const TIMEOUT = 120;
+
+	/**
 	 * Calls a source action and returns the decrypted response body.
 	 *
 	 * @param string               $action Action name.
@@ -38,6 +43,132 @@ final class Client {
 	 * @throws Remote_Exception On any transport, HTTP or authentication failure.
 	 */
 	public function call( string $action, array $params = array() ): string {
+		$request = $this->prepare( $action, $params );
+
+		$response = wp_remote_post(
+			$request['url'],
+			array(
+				'timeout'     => self::TIMEOUT,
+				// A redirect would send the signed request somewhere the
+				// administrator didn't choose.
+				'redirection' => 0,
+				'sslverify'   => true,
+				'headers'     => $request['headers'],
+				'body'        => $request['body'],
+			)
+		);
+
+		if ( is_wp_error( $response ) ) {
+			throw new Remote_Exception( esc_html( $response->get_error_message() ) );
+		}
+
+		return $this->open_response( $request, (int) wp_remote_retrieve_response_code( $response ), (string) wp_remote_retrieve_body( $response ) );
+	}
+
+	/**
+	 * Calls one action several times at once and returns the decrypted
+	 * bodies in the order the calls were given.
+	 *
+	 * Each call is signed with its own sequence number; the source accepts
+	 * them in any order within its replay window. A failed call is returned
+	 * as its exception, and nothing after it is used: callers apply the
+	 * results in order and stop at the first that isn't a string.
+	 *
+	 * Falls back to one call at a time where the requests can't go out
+	 * together, such as through a proxy, which only WordPress's own HTTP
+	 * functions are set up for.
+	 *
+	 * @param string                           $action Action name.
+	 * @param array<int, array<string, mixed>> $calls  Parameters of each call.
+	 *
+	 * @return array<int, string|Remote_Exception>
+	 *
+	 * @throws Remote_Exception Only internally; failures are returned, not thrown.
+	 */
+	public function call_many( string $action, array $calls ): array {
+		$calls = array_values( $calls );
+
+		if ( count( $calls ) < 2 || ! self::can_parallel() ) {
+			$results = array();
+			foreach ( $calls as $params ) {
+				try {
+					$results[] = $this->call( $action, $params );
+				} catch ( Remote_Exception $e ) {
+					$results[] = $e;
+					break;
+				}
+			}
+
+			return $results;
+		}
+
+		$requests = array();
+		$prepared = array();
+		foreach ( $calls as $i => $params ) {
+			try {
+				$prepared[ $i ] = $this->prepare( $action, $params );
+			} catch ( Remote_Exception $e ) {
+				return array( $e );
+			}
+
+			$requests[ $i ] = array(
+				'url'     => $prepared[ $i ]['url'],
+				'headers' => $prepared[ $i ]['headers'],
+				'data'    => $prepared[ $i ]['body'],
+				'type'    => \WpOrg\Requests\Requests::POST,
+			);
+		}
+
+		$responses = \WpOrg\Requests\Requests::request_multiple(
+			$requests,
+			array(
+				'timeout'          => self::TIMEOUT,
+				'connect_timeout'  => 10,
+				'follow_redirects' => false,
+				'verify'           => ABSPATH . WPINC . '/certificates/ca-bundle.crt',
+				'useragent'        => 'WordPress/' . get_bloginfo( 'version' ) . '; ' . home_url( '/' ),
+			)
+		);
+
+		$results = array();
+		foreach ( $prepared as $i => $request ) {
+			$response = $responses[ $i ] ?? null;
+
+			try {
+				if ( ! $response instanceof \WpOrg\Requests\Response ) {
+					throw new Remote_Exception( esc_html( $response instanceof \Throwable ? $response->getMessage() : __( 'The request to the source site failed.', 'jcore-siirto' ) ) );
+				}
+
+				$results[] = $this->open_response( $request, (int) $response->status_code, (string) $response->body );
+			} catch ( Remote_Exception $e ) {
+				$results[] = $e;
+				break;
+			}
+		}
+
+		return $results;
+	}
+
+	/**
+	 * Whether several requests can go out at once from this site.
+	 *
+	 * @return bool
+	 */
+	public static function can_parallel(): bool {
+		return class_exists( \WpOrg\Requests\Requests::class ) && ! ( new \WP_HTTP_Proxy() )->is_enabled();
+	}
+
+	/**
+	 * Builds a signed request, taking the next sequence number.
+	 *
+	 * @param string               $action Action name.
+	 * @param array<string, mixed> $params Parameters.
+	 *
+	 * @return array{url: string, headers: array<string, string>, body: string, seq: int, route: string, cipher: string, deflate: bool, key: array{url: string, id: string, secret: string}}
+	 *
+	 * @throws Remote_Exception If the key is gone.
+	 */
+	private function prepare( string $action, array $params ): array {
 		$key = $this->job->key();
 		if ( null === $key ) {
 			throw new Remote_Exception( esc_html__( 'The migration key is no longer available on this site.', 'jcore-siirto' ) );
@@ -62,33 +193,37 @@ final class Client {
 		$time  = time();
 		$cid   = $this->job->client_id();
 
-		$response = wp_remote_post(
-			self::endpoint( $key['url'], $route ),
-			array(
-				'timeout'     => 120,
-				// A redirect would send the signed request somewhere the
-				// administrator didn't choose.
-				'redirection' => 0,
-				'sslverify'   => true,
-				'headers'     => array(
-					'Content-Type'       => 'application/json',
-					'X-Siirto-Key'       => $key['id'],
-					'X-Siirto-Client'    => $cid,
-					'X-Siirto-Seq'       => (string) $seq,
-					'X-Siirto-Time'      => (string) $time,
-					'X-Siirto-Signature' => Crypto::sign( $key['secret'], Crypto::canonical( $route, $key['id'], $cid, $seq, $time, $body ) ),
-				),
-				'body'        => $body,
-			)
+		return array(
+			'url'     => self::endpoint( $key['url'], $route ),
+			'headers' => array(
+				'Content-Type'       => 'application/json',
+				'X-Siirto-Key'       => $key['id'],
+				'X-Siirto-Client'    => $cid,
+				'X-Siirto-Seq'       => (string) $seq,
+				'X-Siirto-Time'      => (string) $time,
+				'X-Siirto-Signature' => Crypto::sign( $key['secret'], Crypto::canonical( $route, $key['id'], $cid, $seq, $time, $body ) ),
+			),
+			'body'    => $body,
+			'seq'     => $seq,
+			'route'   => $route,
+			'cipher'  => $cipher,
+			'deflate' => $deflate,
+			'key'     => $key,
 		);
+	}
 
-		if ( is_wp_error( $response ) ) {
-			throw new Remote_Exception( esc_html( $response->get_error_message() ) );
-		}
-
-		$status = (int) wp_remote_retrieve_response_code( $response );
-		$raw    = (string) wp_remote_retrieve_body( $response );
-
+	/**
+	 * Checks, decrypts and decompresses a response.
+	 *
+	 * @param array<string, mixed> $request Output of prepare().
+	 * @param int                  $status  HTTP status.
+	 * @param string               $raw     Response body.
+	 *
+	 * @return string
+	 *
+	 * @throws Remote_Exception On an HTTP error or a response that fails authentication.
+	 */
+	private function open_response( array $request, int $status, string $raw ): string {
 		if ( 200 !== $status ) {
 			$error   = json_decode( $raw, true );
 			$message = is_array( $error ) && isset( $error['message'] ) ? (string) $error['message'] : wp_strip_all_tags( substr( $raw, 0, 200 ) );
@@ -97,12 +232,13 @@ final class Client {
 			throw new Remote_Exception( esc_html( sprintf( __( 'The source site answered %1$d: %2$s', 'jcore-siirto' ), $status, $message ) ), (int) $status );
 		}
 
-		$plain = Crypto::open( $key['secret'], $raw, $key['id'] . "\n" . $seq . "\n" . $route, $cipher );
+		$key   = $request['key'];
+		$plain = Crypto::open( $key['secret'], $raw, $key['id'] . "\n" . $request['seq'] . "\n" . $request['route'], $request['cipher'] );
 		if ( null === $plain ) {
 			throw new Remote_Exception( esc_html__( 'The response from the source site could not be authenticated. It may have been altered in transit.', 'jcore-siirto' ) );
 		}
 
-		return $deflate ? self::inflate( $plain ) : $plain;
+		return $request['deflate'] ? self::inflate( $plain ) : $plain;
 	}
 
 	/**

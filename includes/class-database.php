@@ -20,7 +20,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class Database {
 
-	private const DB_VERSION        = '1.0';
+	private const DB_VERSION        = '1.1';
 	private const DB_VERSION_OPTION = 'jcore_siirto_db_version';
 
 	/**
@@ -94,6 +94,7 @@ final class Database {
 			  scopes       VARCHAR(100)    NOT NULL DEFAULT '',
 			  client_id    VARCHAR(64)     NOT NULL DEFAULT '',
 			  last_seq     BIGINT UNSIGNED NOT NULL DEFAULT 0,
+			  seq_window   BIGINT UNSIGNED NOT NULL DEFAULT 0,
 			  failures     INT UNSIGNED    NOT NULL DEFAULT 0,
 			  revoked      TINYINT(1)      NOT NULL DEFAULT 0,
 			  created_by   BIGINT UNSIGNED NOT NULL DEFAULT 0,

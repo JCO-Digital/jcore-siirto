@@ -7,6 +7,7 @@
 
 namespace Jcore\Siirto\Target;
 
+use Jcore\Siirto\Crypto;
 use Jcore\Siirto\Log;
 use Jcore\Siirto\Roots;
 use Jcore\Siirto\Source\Server;
@@ -42,6 +43,13 @@ final class File_Importer {
 	 * Size of the first read, before there is a measurement.
 	 */
 	private const FIRST_READ = 8 * MB_IN_BYTES;
+
+	/**
+	 * File reads sent at once, where the source accepts that. Several reads
+	 * in flight hide the fixed cost of each request (connection, the
+	 * source's WordPress bootstrap) and use more of a fast link.
+	 */
+	private const PARALLEL = 4;
 
 	/**
 	 * Roots in which executable files are skipped when the option is on. These
@@ -201,64 +209,177 @@ final class File_Importer {
 	/**
 	 * Downloads the next batch of the current page.
 	 *
+	 * Plans up to PARALLEL consecutive reads, each a run of whole files or a
+	 * byte range of a large one, sends them at once when the source allows
+	 * it, and applies the answers strictly in order. If an answer covers less
+	 * than planned, as when the source has less memory to spare, the reads
+	 * after it no longer line up; they are dropped and asked for again.
+	 *
 	 * @param array<string, mixed> $files File state.
 	 *
 	 * @return void
 	 *
-	 * @throws \RuntimeException On a malformed response.
+	 * @throws \RuntimeException On a malformed response or a failed first read.
 	 */
 	private function download( array &$files ): void {
-		$root    = (string) $files['roots'][ $files['i'] ][0];
-		$staging = (string) $this->job->staging_dir();
-		$cap     = Server::chunk_size( $this->job->cipher() );
-		$max     = max( MB_IN_BYTES, min( $cap, (int) ( $files['chunk'] ?? self::FIRST_READ ) ) );
-		$budget  = $max;
+		$root     = (string) $files['roots'][ $files['i'] ][0];
+		$staging  = (string) $this->job->staging_dir();
+		$parallel = $this->parallel();
+		$cap      = Server::chunk_size( $this->job->cipher(), $parallel );
+		$max      = max( MB_IN_BYTES, min( $cap, (int) ( $files['chunk'] ?? self::FIRST_READ ) ) );
 
 		if ( $files['partial'] > 0 ) {
 			$this->reconcile_partial( $files, $root, $staging );
 		}
 
-		$request = array();
-		$last    = min( count( $files['items'] ), $files['n'] + self::FILES_PER_READ );
-		for ( $i = $files['n']; $i < $last && $budget > 0; $i++ ) {
-			list( $rel, $size ) = $files['items'][ $i ];
-			$offset             = $i === $files['n'] ? (int) $files['partial'] : 0;
-			$request[]          = array(
-				'root'   => $root,
-				'path'   => $rel,
-				'offset' => $offset,
-				'length' => $size - $offset,
-			);
-			$budget            -= max( 1, $size - $offset );
-		}
+		$reads = $this->plan( $files, $root, $max, $parallel );
+		$calls = array_map(
+			static fn( array $read ): array => array(
+				'files' => $read,
+				'max'   => $max,
+			),
+			$reads
+		);
 
-		$this->job->state['current'] = $root . '/' . $request[0]['path'];
+		$this->job->state['current'] = $root . '/' . $reads[0][0]['path'];
 
 		$started = microtime( true );
-		$data    = $this->client->call(
-			'read',
-			array(
-				'files' => $request,
-				'max'   => $max,
-			)
-		);
+		$results = $this->client->call_many( 'read', $calls );
 		$elapsed = microtime( true ) - $started;
-		$pos     = 0;
-		$length  = strlen( $data );
+		$filled  = 0;
 
-		// Only a read that filled its budget says something about the
-		// connection; one cut short by the file count mostly measures overhead.
-		// Grow or shrink at most twofold per read so one odd request can't
+		foreach ( $reads as $k => $read ) {
+			$data = $results[ $k ] ?? null;
+
+			if ( ! is_string( $data ) ) {
+				// The first read failing is an error for the runner to retry;
+				// a later one just ends this batch.
+				if ( 0 === $k && $data instanceof \Throwable ) {
+					throw $data;
+				}
+				break;
+			}
+
+			if ( strlen( $data ) >= 0.75 * $max ) {
+				++$filled;
+			}
+
+			if ( ! $this->apply( $files, $root, $staging, $read, $data, 0 === $k ) ) {
+				break;
+			}
+		}
+
+		// Only reads that filled their budget say something about the
+		// connection; ones cut short by the file count mostly measure overhead.
+		// The reads run side by side, so a full one took about the whole time.
+		// Grow or shrink at most twofold per batch so one odd request can't
 		// swing it far.
-		if ( $length >= 0.75 * $max ) {
+		if ( $filled > 0 ) {
 			$ideal          = (int) ( $max * self::READ_SECONDS / max( 0.05, $elapsed ) );
 			$files['chunk'] = max( MB_IN_BYTES, min( $cap, 2 * $max, max( intdiv( $max, 2 ), $ideal ) ) );
 		}
+	}
 
-		foreach ( $request as $wanted ) {
+	/**
+	 * How many reads to send at once.
+	 *
+	 * @return int
+	 */
+	private function parallel(): int {
+		$features = (array) ( $this->job->state['source']['features'] ?? array() );
+
+		// With the pure-PHP cipher, decrypting is the bottleneck, and the
+		// answers are decrypted one after the other anyway.
+		if ( ! in_array( 'parallel', $features, true ) || ! Crypto::is_fast( $this->job->cipher() ) || ! Client::can_parallel() ) {
+			return 1;
+		}
+
+		/**
+		 * Filters how many file reads the target sends to the source at once.
+		 *
+		 * @param int $parallel Reads at once, 1 to 16.
+		 */
+		return max( 1, min( 16, (int) apply_filters( 'jcore_siirto_parallel_reads', self::PARALLEL ) ) );
+	}
+
+	/**
+	 * Splits the next stretch of the current page into consecutive reads.
+	 *
+	 * @param array<string, mixed> $files    File state.
+	 * @param string               $root     Current root.
+	 * @param int                  $max      Bytes per read.
+	 * @param int                  $parallel Most reads.
+	 *
+	 * @return array<int, array<int, array{root: string, path: string, offset: int, length: int}>>
+	 */
+	private function plan( array $files, string $root, int $max, int $parallel ): array {
+		$count  = count( $files['items'] );
+		$n      = (int) $files['n'];
+		$offset = (int) $files['partial'];
+		$reads  = array();
+
+		for ( $k = 0; $k < $parallel && $n < $count; $k++ ) {
+			$read   = array();
+			$budget = $max;
+			$last   = min( $count, $n + self::FILES_PER_READ );
+
+			while ( $n < $last && $budget > 0 ) {
+				list( $rel, $size ) = $files['items'][ $n ];
+				$left               = max( 0, (int) $size - $offset );
+				$take               = min( $left, $budget );
+				$read[]             = array(
+					'root'   => $root,
+					'path'   => (string) $rel,
+					'offset' => $offset,
+					'length' => $take,
+				);
+				$budget            -= max( 1, $take );
+
+				if ( $take < $left ) {
+					// The rest of this file starts the next read.
+					$offset += $take;
+					break;
+				}
+
+				++$n;
+				$offset = 0;
+			}
+
+			$reads[] = $read;
+		}
+
+		return $reads;
+	}
+
+	/**
+	 * Writes one read's answer to staging and moves the position on.
+	 *
+	 * @param array<string, mixed>                                                    $files   File state.
+	 * @param string                                                                  $root    Current root.
+	 * @param string                                                                  $staging Staging directory.
+	 * @param array<int, array{root: string, path: string, offset: int, length: int}> $read    What was asked for.
+	 * @param string                                                                  $data    The answer.
+	 * @param bool                                                                    $first   Whether this is the batch's first read, which must line up.
+	 *
+	 * @return bool Whether the answer covered everything asked for, so the next read lines up.
+	 *
+	 * @throws \RuntimeException On a malformed answer.
+	 */
+	private function apply( array &$files, string $root, string $staging, array $read, string $data, bool $first ): bool {
+		$pos    = 0;
+		$length = strlen( $data );
+
+		foreach ( $read as $wanted ) {
+			$current = $files['items'][ $files['n'] ] ?? null;
+
+			// An earlier read covered less than planned.
+			if ( null === $current || (string) $current[0] !== $wanted['path'] || (int) $files['partial'] !== $wanted['offset'] ) {
+				return false;
+			}
+
 			if ( $pos >= $length ) {
 				// The source stopped at its size budget; carry on next time.
-				break;
+				return false;
 			}
 
 			$header_length = unpack( 'N', substr( $data, $pos, 4 ) )[1] ?? 0;
@@ -266,7 +387,10 @@ final class File_Importer {
 			$pos          += 4 + $header_length;
 
 			if ( ! is_array( $header ) || ( $header['root'] ?? null ) !== $root || ( $header['path'] ?? null ) !== $wanted['path'] || (int) ( $header['offset'] ?? -1 ) !== $wanted['offset'] ) {
-				throw new \RuntimeException( esc_html__( 'The source sent files out of order.', 'jcore-siirto' ) );
+				if ( $first ) {
+					throw new \RuntimeException( esc_html__( 'The source sent files out of order.', 'jcore-siirto' ) );
+				}
+				return false;
 			}
 
 			$bytes = (int) ( $header['length'] ?? 0 );
@@ -277,7 +401,7 @@ final class File_Importer {
 				throw new \RuntimeException( esc_html__( 'The source sent a truncated file.', 'jcore-siirto' ) );
 			}
 
-			$listed_size = (int) $files['items'][ $files['n'] ][1];
+			$listed_size = (int) $current[1];
 
 			if ( isset( $header['error'] ) ) {
 				$this->skip_file( $root . '/' . $wanted['path'], 'source: ' . (string) $header['error'], $listed_size - $wanted['offset'] );
@@ -300,9 +424,15 @@ final class File_Importer {
 				$this->advance( $files );
 			} else {
 				$files['partial'] = $done;
-				break;
+
+				// Less than asked for: the source ran out of budget.
+				if ( $bytes < $wanted['length'] ) {
+					return false;
+				}
 			}
 		}
+
+		return true;
 	}
 
 	/**

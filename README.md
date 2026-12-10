@@ -78,6 +78,9 @@ is made by an administrator of that site.
    of downloaded. Copies keep the source's modification times, so migrating the same site a
    second time only downloads what changed. Roots on another disk than staging are always
    downloaded; staging never writes into an existing file, so a link can't alter the live one.
+   Files are read four requests at a time when the source supports it (filter
+   `jcore_siirto_parallel_reads`, 1 to 16), which hides each request's fixed cost; answers
+   are applied strictly in order.
 4. Nothing live has changed yet. The administrator types the site's host name and their
    password to **finalize**: staged top-level entries are `rename()`d into place (what they
    replace is moved aside) and the tables are swapped with one atomic `RENAME TABLE`
@@ -137,9 +140,11 @@ whole target, so both ends are locked down:
   administrator's password; the site admin email is notified when a key is first used.
 - **Binding**: the first target to present a valid signature binds the key to its random
   client ID; a copy of the key used anywhere else is refused.
-- **Requests** are signed with HMAC-SHA256 over the route, key ID, client ID, a strictly
-  increasing sequence number, a timestamp (±5 min) and the body hash. Replays, reordering,
-  changed bodies and redirected actions all fail. Redirects are not followed.
+- **Requests** are signed with HMAC-SHA256 over the route, key ID, client ID, a sequence
+  number, a timestamp (±5 min) and the body hash. Each sequence number is accepted once:
+  above the highest seen so far, or among the 64 below it if unused (a sliding window, as in
+  IPsec, so reads sent at once may arrive in any order). Replays, changed bodies and
+  redirected actions all fail. Redirects are not followed.
 - **Responses** are encrypted and authenticated with XChaCha20-Poly1305 or AES-256-GCM,
   bound to the request (key ID, sequence, route), so they can't be read, altered or swapped
   in transit, even through a TLS-terminating proxy. The target picks the cipher on connect
