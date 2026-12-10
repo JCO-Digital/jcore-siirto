@@ -459,8 +459,11 @@ final class Job {
 		$rows_total  = (int) ( $totals['rows'] ?? 0 );
 		$db_total    = (int) ( $totals['db_bytes'] ?? 0 );
 
-		$files_done = min( $files_total, (int) ( $stats['files'] ?? 0 ) + (int) ( $stats['files_skipped'] ?? 0 ) );
-		$bytes_done = min( $bytes_total, (int) ( $stats['bytes'] ?? 0 ) + (int) ( $stats['bytes_skipped'] ?? 0 ) );
+		$files_reused = (int) ( $stats['files_reused'] ?? 0 );
+		$bytes_reused = (int) ( $stats['bytes_reused'] ?? 0 );
+
+		$files_done = min( $files_total, (int) ( $stats['files'] ?? 0 ) + (int) ( $stats['files_skipped'] ?? 0 ) + $files_reused );
+		$bytes_done = min( $bytes_total, (int) ( $stats['bytes'] ?? 0 ) + (int) ( $stats['bytes_skipped'] ?? 0 ) + $bytes_reused );
 		$rows_done  = (int) ( $stats['rows'] ?? 0 );
 
 		$tables_total = count( $this->state['db']['tables'] ?? array() );
@@ -476,6 +479,11 @@ final class Job {
 		$seconds  = (float) ( $stats['seconds'] ?? 0 );
 		$fraction = $work > 0 ? min( 1.0, $done / $work ) : 0.0;
 
+		// Reused files take next to no time, so the time left follows the
+		// pace of the work that is actually transferred.
+		$moved = $done - $bytes_reused - $files_reused * $per_file;
+		$rate  = $seconds > 0 ? $moved / $seconds : 0.0;
+
 		return array(
 			'files_done'   => $files_done,
 			'files_total'  => $files_total,
@@ -489,7 +497,7 @@ final class Job {
 			'seconds'      => (int) $seconds,
 			'bytes_per_s'  => $seconds > 0 ? (int) ( (int) ( $stats['bytes'] ?? 0 ) / $seconds ) : 0,
 			// Too early to say until there is half a minute of data.
-			'eta'          => $seconds >= 30 && $fraction > 0.001 ? (int) ( $seconds * ( 1 - $fraction ) / $fraction ) : null,
+			'eta'          => $seconds >= 30 && $rate > 0 ? (int) ( ( $work - $done ) / $rate ) : null,
 		);
 	}
 }

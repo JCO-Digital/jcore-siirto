@@ -80,7 +80,14 @@ final class Staging {
 			throw new \RuntimeException( esc_html( 'Staged file is out of step: ' . $root . '/' . $rel ) );
 		}
 
+		// A file starts afresh as a new file, never by truncating the old
+		// one: that may be a hard link to the live file (see link()), and
+		// writing into it would change the live site.
 		clearstatcache( true, $path );
+		if ( 0 === $offset && file_exists( $path ) && ! unlink( $path ) ) {
+			throw new \RuntimeException( esc_html( 'Could not replace ' . $root . '/' . $rel ) );
+		}
+
 		$handle = fopen( $path, 0 === $offset ? 'wb' : 'ab' );
 		if ( false === $handle ) {
 			throw new \RuntimeException( esc_html( 'Could not write ' . $root . '/' . $rel ) );
@@ -107,7 +114,56 @@ final class Staging {
 		$path = self::path( $staging, $root, $rel );
 		clearstatcache( true, $path );
 
-		return is_link( $path ) || ! is_file( $path ) ? null : (int) filesize( $path );
+		if ( is_link( $path ) || ! is_file( $path ) ) {
+			return null;
+		}
+
+		// A file with other hard links isn't a half-copied download; never
+		// append to it.
+		$stat = stat( $path );
+
+		return false === $stat || $stat['nlink'] > 1 ? null : (int) $stat['size'];
+	}
+
+	/**
+	 * Stages a file by hard-linking the live file that is the same as the
+	 * source's, instead of downloading it again.
+	 *
+	 * A hard link takes no space and no time, and stays valid when the live
+	 * entry is set aside on finalizing. write() never writes into an existing
+	 * staged file, so the live file can't be changed through the link.
+	 *
+	 * @param string $staging Staging directory.
+	 * @param string $root    Root the file belongs to.
+	 * @param string $rel     Path relative to the root.
+	 * @param string $live    The live file, as Roots::resolve() returned it.
+	 *
+	 * @return bool False if the link couldn't be made; the file is downloaded then.
+	 *
+	 * @throws \RuntimeException On an unsafe path or if the directory can't be created.
+	 */
+	public static function link( string $staging, string $root, string $rel, string $live ): bool {
+		static $last_dir = '';
+
+		$path = self::path( $staging, $root, $rel );
+		$dir  = dirname( $path );
+
+		if ( $dir !== $last_dir ) {
+			if ( ! wp_mkdir_p( $dir ) ) {
+				throw new \RuntimeException( esc_html( 'Could not create directory for ' . $root . '/' . $rel ) );
+			}
+			$last_dir = $dir;
+		}
+
+		if ( ( file_exists( $path ) || is_link( $path ) ) && ! unlink( $path ) ) {
+			return false;
+		}
+
+		// Expected to fail now and then, such as for a file owned by another
+		// system user where the kernel protects hard links; that file is
+		// downloaded instead, so the warning would only be noise.
+		// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		return @link( $live, $path );
 	}
 
 	/**

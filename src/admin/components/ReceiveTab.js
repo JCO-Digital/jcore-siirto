@@ -420,6 +420,9 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 	const [ skipTransients, setSkipTransients ] = useState(
 		previous?.skip_transients ?? true
 	);
+	const [ reuseFiles, setReuseFiles ] = useState(
+		previous?.reuse_files ?? true
+	);
 	const [ exclude, setExclude ] = useState( () =>
 		( previous?.exclude || [] ).join( '\n' )
 	);
@@ -497,6 +500,19 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 							) }
 							checked={ skipExecutables }
 							onChange={ setSkipExecutables }
+						/>
+						<CheckboxControl
+							__nextHasNoMarginBottom
+							label={ __(
+								'Reuse files this site already has',
+								'jcore-siirto'
+							) }
+							help={ __(
+								'Files with the same size and modification time as on the source, such as those copied by an earlier migration, are not downloaded again.',
+								'jcore-siirto'
+							) }
+							checked={ reuseFiles }
+							onChange={ setReuseFiles }
 						/>
 						<TextareaControl
 							__nextHasNoMarginBottom
@@ -595,6 +611,7 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 								database,
 								skip_executables: skipExecutables,
 								skip_transients: skipTransients,
+								reuse_files: reuseFiles,
 								exclude,
 							} ).catch( () => {} )
 						}
@@ -816,6 +833,24 @@ function Stats( { job } ) {
 							( progress.files_total || 0 ).toLocaleString(),
 							formatBytes( progress.bytes_done || 0 ),
 							formatBytes( progress.bytes_total || 0 )
+						) }
+					</dd>
+				</>
+			) }
+			{ stats.files_reused > 0 && (
+				<>
+					<dt>{ __( 'Already here', 'jcore-siirto' ) }</dt>
+					<dd>
+						{ sprintf(
+							/* translators: 1: number of files, 2: their size */
+							_n(
+								'%1$s file (%2$s), not downloaded again',
+								'%1$s files (%2$s), not downloaded again',
+								stats.files_reused,
+								'jcore-siirto'
+							),
+							stats.files_reused.toLocaleString(),
+							formatBytes( stats.bytes_reused || 0 )
 						) }
 					</dd>
 				</>
