@@ -71,6 +71,12 @@ final class Server {
 	public const FEATURES = array( 'scan', 'files', 'deflate' );
 
 	/**
+	 * Optional abilities, reported by hello but not required of the source.
+	 * `parallel`: requests within the replay window may arrive out of order.
+	 */
+	public const OPTIONAL = array( 'parallel' );
+
+	/**
 	 * Extensions of formats that are already compressed, so deflating them
 	 * again costs time and saves nothing.
 	 */
@@ -352,7 +358,7 @@ final class Server {
 			'tables'   => in_array( 'database', $this->key['scopes'], true ) ? self::tables() : array(),
 			'sodium'   => extension_loaded( 'sodium' ),
 			'ciphers'  => Crypto::ciphers(),
-			'features' => self::FEATURES,
+			'features' => array_merge( self::FEATURES, self::OPTIONAL ),
 		);
 	}
 
@@ -805,15 +811,18 @@ final class Server {
 	 * fallback it stays at 1 MB, as that takes seconds per megabyte.
 	 *
 	 * @param string $cipher Cipher the responses are sealed with.
+	 * @param int    $share  How many responses are held at once. The HTTP
+	 *                       library keeps several copies of each response it
+	 *                       receives, so each gets its own share of memory.
 	 *
 	 * @return int
 	 */
-	public static function chunk_size( string $cipher = Crypto::XCHACHA ): int {
+	public static function chunk_size( string $cipher = Crypto::XCHACHA, int $share = 1 ): int {
 		if ( ! Crypto::is_fast( $cipher ) ) {
 			return MB_IN_BYTES;
 		}
 
-		return (int) max( MB_IN_BYTES, min( self::MAX_CHUNK, intdiv( self::free_memory(), 6 ) ) );
+		return (int) max( MB_IN_BYTES, min( self::MAX_CHUNK, intdiv( self::free_memory(), 6 * max( 1, $share ) ) ) );
 	}
 
 	/**

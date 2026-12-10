@@ -34,6 +34,12 @@ final class Keys {
 	public const MAX_HOURS = 72;
 
 	/**
+	 * How far below the highest sequence number a request may arrive and
+	 * still be accepted, if its number is unused. One bit each in seq_window.
+	 */
+	public const SEQ_WINDOW = 64;
+
+	/**
 	 * Failed signature checks after which a key is revoked.
 	 */
 	private const MAX_FAILURES = 10;
@@ -171,8 +177,18 @@ final class Keys {
 	}
 
 	/**
-	 * Consumes a sequence number. Each may be used once, and only in increasing
-	 * order, which makes a captured request worthless.
+	 * Consumes a sequence number. Each may be used once, which makes a
+	 * captured request worthless.
+	 *
+	 * A target may send a few requests at once, which can arrive out of
+	 * order, so numbers are accepted like IPsec's anti-replay window: a number
+	 * above the highest seen so far, or one of the SEQ_WINDOW numbers below it
+	 * that hasn't been used. `seq_window` records which of those were used:
+	 * bit n stands for last_seq - 1 - n. A target that sends one request at a
+	 * time only ever takes the first branch, as before.
+	 *
+	 * One UPDATE checks and records the number, so concurrent requests can't
+	 * both take it.
 	 *
 	 * @param string $id  Key ID.
 	 * @param int    $seq Sequence number from the request.
@@ -182,15 +198,41 @@ final class Keys {
 	public static function consume_seq( string $id, int $seq ): bool {
 		global $wpdb;
 
+		if ( $seq < 1 ) {
+			return false;
+		}
+
+		// Arithmetic on last_seq is done signed: an unsigned result below zero
+		// is an error in strict mode. seq_window is assigned before last_seq,
+		// so it sees the old value under both MySQL's left-to-right and
+		// MariaDB's simultaneous assignment. Shifts of 64 or more give 0.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic compare-and-set on a custom table.
 		$updated = $wpdb->query(
 			$wpdb->prepare(
-				'UPDATE %i SET last_seq = %d, last_used_at = %s, last_ip = %s WHERE id = %s AND last_seq < %d',
+				'UPDATE %i SET
+					seq_window = CASE
+						WHEN %d > CAST(last_seq AS SIGNED) THEN ( seq_window << ( %d - CAST(last_seq AS SIGNED) ) ) | ( 1 << ( %d - CAST(last_seq AS SIGNED) - 1 ) )
+						ELSE seq_window | ( 1 << ( CAST(last_seq AS SIGNED) - %d - 1 ) )
+					END,
+					last_seq = GREATEST( last_seq, %d ),
+					last_used_at = %s,
+					last_ip = %s
+				WHERE id = %s AND (
+					%d > CAST(last_seq AS SIGNED)
+					OR ( CAST(last_seq AS SIGNED) - %d BETWEEN 1 AND %d AND ( seq_window & ( 1 << ( CAST(last_seq AS SIGNED) - %d - 1 ) ) ) = 0 )
+				)',
 				Database::table( 'keys' ),
+				$seq,
+				$seq,
+				$seq,
+				$seq,
 				$seq,
 				gmdate( 'Y-m-d H:i:s' ),
 				Log::ip(),
 				$id,
+				$seq,
+				$seq,
+				self::SEQ_WINDOW,
 				$seq
 			)
 		);
