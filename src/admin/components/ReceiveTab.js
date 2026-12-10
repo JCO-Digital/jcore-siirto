@@ -10,7 +10,15 @@ import {
 	TextareaControl,
 	TextControl,
 } from '@wordpress/components';
-import { Fragment, useEffect, useRef, useState } from '@wordpress/element';
+import {
+	Fragment,
+	memo,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from '@wordpress/element';
 import { __, _n, sprintf } from '@wordpress/i18n';
 import Notices from './Notices';
 import LogTable from './LogTable';
@@ -29,6 +37,15 @@ const PATH = '/jcore-siirto/v1/receive';
  * Composer packages are code that replaces this site's own.
  */
 const OPT_IN_ROOTS = [ 'root', 'vendor' ];
+
+/**
+ * Entries of a file group listed at a time. A flat uploads folder can have
+ * hundreds of thousands, one per file.
+ */
+const PAGE = 100;
+
+const EMPTY = [];
+const EMPTY_SET = new Set();
 
 /**
  * Statuses in which the browser keeps calling the server to make progress.
@@ -358,23 +375,35 @@ function OptionsCard( props ) {
  * @param {Object|null} previous Options of an earlier migration to repeat.
  * @return {string[]} Ticked names.
  */
+/**
+ * What starts ticked in a file group: everything (or nothing, for the
+ * opt-in groups), or what the previous migration from this source copied.
+ *
+ * @param {string}      root     File group.
+ * @param {string[]}    names    Its top-level names.
+ * @param {Object|null} previous Options of the previous migration.
+ * @return {Set<string>} Ticked names.
+ */
 function initialSelection( root, names, previous ) {
 	if ( ! previous ) {
-		return OPT_IN_ROOTS.includes( root ) ? [] : names;
+		return new Set( OPT_IN_ROOTS.includes( root ) ? [] : names );
 	}
 	if ( ! ( previous.roots || [] ).includes( root ) ) {
-		return [];
+		return new Set();
 	}
-	const skipped = ( previous.skip || {} )[ root ] || [];
-	return names.filter( ( name ) => ! skipped.includes( name ) );
+	const skipped = new Set( ( previous.skip || {} )[ root ] || [] );
+	return new Set( names.filter( ( name ) => ! skipped.has( name ) ) );
 }
 
 function OptionsForm( { data, job, call, busy, previous, notice } ) {
 	const source = job.source;
 	const labels = rootLabels();
 	const canFiles = data.checks.files;
-	const available = canFiles ? source.roots : [];
-	const entries = scanEntries( job.scan );
+	const available = useMemo(
+		() => ( canFiles ? source.roots : EMPTY ),
+		[ canFiles, source.roots ]
+	);
+	const entries = useMemo( () => scanEntries( job.scan ), [ job.scan ] );
 	const [ selected, setSelected ] = useState( () =>
 		Object.fromEntries(
 			available.map( ( root ) => [
@@ -387,24 +416,28 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 			] )
 		)
 	);
+	const select = useCallback(
+		( root, names ) =>
+			setSelected( ( current ) => ( { ...current, [ root ]: names } ) ),
+		[]
+	);
 	const roots = available.filter(
-		( root ) => ( selected[ root ] || [] ).length > 0
+		( root ) => ( selected[ root ]?.size || 0 ) > 0
 	);
-	const skip = Object.fromEntries(
-		roots.map( ( root ) => [
-			root,
-			( entries[ root ] || [] )
-				.map( ( entry ) => entry.name )
-				.filter( ( name ) => ! selected[ root ].includes( name ) ),
-		] )
-	);
-	const chosen = roots.flatMap( ( root ) =>
-		( entries[ root ] || [] ).filter( ( entry ) =>
-			selected[ root ].includes( entry.name )
-		)
-	);
-	const chosenFiles = chosen.reduce( ( sum, entry ) => sum + entry.files, 0 );
-	const chosenBytes = chosen.reduce( ( sum, entry ) => sum + entry.bytes, 0 );
+	const { chosenFiles, chosenBytes } = useMemo( () => {
+		let files = 0;
+		let bytes = 0;
+		for ( const root of available ) {
+			const ticked = selected[ root ];
+			for ( const entry of entries[ root ] || [] ) {
+				if ( ticked?.has( entry.name ) ) {
+					files += entry.files;
+					bytes += entry.bytes;
+				}
+			}
+		}
+		return { chosenFiles: files, chosenBytes: bytes };
+	}, [ available, entries, selected ] );
 	const dbBytes = Object.values( source.tables || {} ).reduce(
 		( sum, table ) => sum + table.bytes,
 		0
@@ -457,6 +490,7 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 				{ available.map( ( root ) => (
 					<RootChecklist
 						key={ root }
+						root={ root }
 						label={ labels[ root ] }
 						help={
 							root === 'vendor'
@@ -466,11 +500,9 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 								  )
 								: undefined
 						}
-						entries={ entries[ root ] || [] }
-						selected={ selected[ root ] || [] }
-						onChange={ ( names ) =>
-							setSelected( { ...selected, [ root ]: names } )
-						}
+						entries={ entries[ root ] || EMPTY }
+						selected={ selected[ root ] }
+						onChange={ select }
 					/>
 				) ) }
 				{ roots.includes( 'vendor' ) && (
@@ -607,7 +639,19 @@ function OptionsForm( { data, job, call, busy, previous, notice } ) {
 						onClick={ () =>
 							call( 'start', {
 								roots,
-								skip,
+								skip: Object.fromEntries(
+									roots.map( ( root ) => [
+										root,
+										( entries[ root ] || [] )
+											.map( ( entry ) => entry.name )
+											.filter(
+												( name ) =>
+													! selected[ root ].has(
+														name
+													)
+											),
+									] )
+								),
 								database,
 								skip_executables: skipExecutables,
 								skip_transients: skipTransients,
@@ -653,19 +697,70 @@ function scanEntries( scan ) {
 	);
 }
 
-function RootChecklist( { label, help, entries, selected, onChange } ) {
-	const names = entries.map( ( entry ) => entry.name );
-	const files = entries.reduce( ( sum, entry ) => sum + entry.files, 0 );
-	const bytes = entries.reduce( ( sum, entry ) => sum + entry.bytes, 0 );
-	const all = names.length > 0 && selected.length === names.length;
-	const some = selected.length > 0 && ! all;
+/**
+ * A file group's checkbox, with its top-level entries listed below it on
+ * request. Rows are only rendered while the list is open, a page at a time.
+ *
+ * @param {Object}      props          Props.
+ * @param {string}      props.root     File group.
+ * @param {string}      props.label    Its label.
+ * @param {string}      props.help     Help text.
+ * @param {Object[]}    props.entries  Its entries, largest first.
+ * @param {Set<string>} props.selected Ticked names.
+ * @param {Function}    props.onChange Called with the root and the new Set.
+ */
+const RootChecklist = memo( function RootChecklist( {
+	root,
+	label,
+	help,
+	entries,
+	selected = EMPTY_SET,
+	onChange,
+} ) {
+	const [ open, setOpen ] = useState( false );
+	const [ query, setQuery ] = useState( '' );
+	const [ limit, setLimit ] = useState( PAGE );
 
-	const toggle = ( name, on ) =>
-		onChange(
-			on
-				? [ ...selected, name ]
-				: selected.filter( ( item ) => item !== name )
-		);
+	const { names, files, bytes } = useMemo(
+		() => ( {
+			names: entries.map( ( entry ) => entry.name ),
+			files: entries.reduce( ( sum, entry ) => sum + entry.files, 0 ),
+			bytes: entries.reduce( ( sum, entry ) => sum + entry.bytes, 0 ),
+		} ),
+		[ entries ]
+	);
+	const matching = useMemo( () => {
+		const needle = query.trim().toLowerCase();
+		return needle
+			? entries.filter( ( entry ) =>
+					entry.name.toLowerCase().includes( needle )
+			  )
+			: entries;
+	}, [ entries, query ] );
+
+	const all = names.length > 0 && selected.size === names.length;
+	const some = selected.size > 0 && ! all;
+
+	const toggle = ( name, on ) => {
+		const next = new Set( selected );
+		if ( on ) {
+			next.add( name );
+		} else {
+			next.delete( name );
+		}
+		onChange( root, next );
+	};
+	const setMatching = ( on ) => {
+		const next = new Set( selected );
+		for ( const entry of matching ) {
+			if ( on ) {
+				next.add( entry.name );
+			} else {
+				next.delete( entry.name );
+			}
+		}
+		onChange( root, next );
+	};
 
 	return (
 		<div className="jcore-siirto-root">
@@ -687,52 +782,155 @@ function RootChecklist( { label, help, entries, selected, onChange } ) {
 				checked={ all }
 				indeterminate={ some }
 				disabled={ names.length === 0 }
-				onChange={ ( on ) => onChange( on ? names : [] ) }
+				onChange={ ( on ) =>
+					onChange( root, new Set( on ? names : [] ) )
+				}
 			/>
 			{ names.length > 1 && (
-				<details className="jcore-siirto-entries">
+				<details
+					className="jcore-siirto-entries"
+					onToggle={ ( event ) => setOpen( event.target.open ) }
+				>
 					<summary>
 						{ sprintf(
 							/* translators: 1: selected entries, 2: all entries */
-							__( '%1$d of %2$d selected', 'jcore-siirto' ),
-							selected.length,
-							names.length
+							__( '%1$s of %2$s selected', 'jcore-siirto' ),
+							selected.size.toLocaleString(),
+							names.length.toLocaleString()
 						) }
 					</summary>
-					<ul>
-						{ entries.map( ( entry ) => (
-							<li key={ entry.name }>
-								<CheckboxControl
-									__nextHasNoMarginBottom
-									label={ sprintf(
-										/* translators: 1: folder or file name, 2: size, 3: number of files */
-										_n(
-											'%1$s — %2$s, %3$s file',
-											'%1$s — %2$s, %3$s files',
-											entry.files,
+					{ open && (
+						<>
+							{ names.length > PAGE && (
+								<div className="jcore-siirto-filter">
+									<TextControl
+										__nextHasNoMarginBottom
+										__next40pxDefaultSize
+										label={ __(
+											'Filter by name',
+											'jcore-siirto'
+										) }
+										value={ query }
+										onChange={ ( value ) => {
+											setQuery( value );
+											setLimit( PAGE );
+										} }
+									/>
+									{ query.trim() !== '' && (
+										<p>
+											{ sprintf(
+												/* translators: %s: number of matching entries */
+												_n(
+													'%s match',
+													'%s matches',
+													matching.length,
+													'jcore-siirto'
+												),
+												matching.length.toLocaleString()
+											) }{ ' ' }
+											<Button
+												variant="link"
+												disabled={
+													matching.length === 0
+												}
+												onClick={ () =>
+													setMatching( true )
+												}
+											>
+												{ __(
+													'Select all matches',
+													'jcore-siirto'
+												) }
+											</Button>{ ' ' }
+											<Button
+												variant="link"
+												disabled={
+													matching.length === 0
+												}
+												onClick={ () =>
+													setMatching( false )
+												}
+											>
+												{ __(
+													'Deselect all matches',
+													'jcore-siirto'
+												) }
+											</Button>
+										</p>
+									) }
+								</div>
+							) }
+							<ul>
+								{ matching.slice( 0, limit ).map( ( entry ) => (
+									<EntryRow
+										key={ entry.name }
+										entry={ entry }
+										checked={ selected.has( entry.name ) }
+										onToggle={ toggle }
+									/>
+								) ) }
+							</ul>
+							{ matching.length > limit && (
+								<Button
+									variant="secondary"
+									onClick={ () =>
+										setLimit( ( n ) => n + PAGE )
+									}
+								>
+									{ sprintf(
+										/* translators: 1: entries shown, 2: all matching entries */
+										__(
+											'Show more (%1$s of %2$s shown)',
 											'jcore-siirto'
 										),
-										entry.name + ( entry.isDir ? '/' : '' ),
-										formatBytes( entry.bytes ),
-										entry.files.toLocaleString()
+										limit.toLocaleString(),
+										matching.length.toLocaleString()
 									) }
-									checked={ selected.includes( entry.name ) }
-									onChange={ ( on ) =>
-										toggle( entry.name, on )
-									}
-								/>
-							</li>
-						) ) }
-					</ul>
+								</Button>
+							) }
+						</>
+					) }
 				</details>
 			) }
 		</div>
+	);
+} );
+
+/**
+ * One top-level entry of a file group.
+ *
+ * @param {Object}   props          Props.
+ * @param {Object}   props.entry    The entry.
+ * @param {boolean}  props.checked  Whether it is ticked.
+ * @param {Function} props.onToggle Called with its name and the new state.
+ */
+function EntryRow( { entry, checked, onToggle } ) {
+	return (
+		<li>
+			<CheckboxControl
+				__nextHasNoMarginBottom
+				label={ sprintf(
+					/* translators: 1: folder or file name, 2: size, 3: number of files */
+					_n(
+						'%1$s — %2$s, %3$s file',
+						'%1$s — %2$s, %3$s files',
+						entry.files,
+						'jcore-siirto'
+					),
+					entry.name + ( entry.isDir ? '/' : '' ),
+					formatBytes( entry.bytes ),
+					entry.files.toLocaleString()
+				) }
+				checked={ checked }
+				onChange={ ( on ) => onToggle( entry.name, on ) }
+			/>
+		</li>
 	);
 }
 
 function ScanningCard( { job, call, busy } ) {
 	const labels = rootLabels();
-	const entries = scanEntries( job.scan );
+	const totals = job.scan_totals || {};
 	const waiting = job.scanning || [];
 
 	return (
@@ -749,15 +947,7 @@ function ScanningCard( { job, call, busy } ) {
 				</p>
 				<dl className="jcore-siirto-facts">
 					{ ( job.source?.roots || [] ).map( ( root ) => {
-						const items = entries[ root ] || [];
-						const files = items.reduce(
-							( sum, entry ) => sum + entry.files,
-							0
-						);
-						const bytes = items.reduce(
-							( sum, entry ) => sum + entry.bytes,
-							0
-						);
+						const [ files, bytes ] = totals[ root ] || [ 0, 0 ];
 						const done = ! waiting.includes( root );
 						return (
 							<Fragment key={ root }>

@@ -134,6 +134,10 @@ final class Client {
 		foreach ( $prepared as $i => $request ) {
 			$response = $responses[ $i ] ?? null;
 
+			// The HTTP library keeps about three copies of each body. Let them
+			// go as each is opened, so the plain texts don't pile up on top.
+			unset( $responses[ $i ] );
+
 			try {
 				if ( ! $response instanceof \WpOrg\Requests\Response ) {
 					throw new Remote_Exception( esc_html( $response instanceof \Throwable ? $response->getMessage() : __( 'The request to the source site failed.', 'jcore-siirto' ) ) );

@@ -217,6 +217,22 @@ final class Job {
 	}
 
 	/**
+	 * Options without the names left out, which can be hundreds of thousands
+	 * with flat uploads and aren't needed for showing progress.
+	 *
+	 * @param array<string, mixed>|null $options Options.
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	public static function brief( ?array $options ): ?array {
+		if ( null !== $options ) {
+			unset( $options['skip'] );
+		}
+
+		return $options;
+	}
+
+	/**
 	 * Reduces a site address to what identifies the site: host and path,
 	 * without the scheme, case or a trailing slash.
 	 *
@@ -424,8 +440,9 @@ final class Job {
 			'created_by'       => $this->created_by,
 			'source_url'       => (string) ( $this->state['key']['url'] ?? '' ),
 			'source'           => $this->state['source'] ?? null,
-			'options'          => $this->state['options'] ?? null,
-			'previous'         => $this->state['previous'] ?? null,
+			'options'          => self::brief( $this->state['options'] ?? null ),
+			// The previous choices preselect the options form, and nothing else.
+			'previous'         => 'connected' === $this->status ? ( $this->state['previous'] ?? null ) : null,
 			'target'           => $this->state['target'] ?? null,
 			'stats'            => $this->state['stats'] ?? array(),
 			'current'          => (string) ( $this->state['current'] ?? '' ),
@@ -433,7 +450,10 @@ final class Job {
 			// Once files or tables have started moving, the only ways out are
 			// completing the migration or rolling it back.
 			'finalize_started' => isset( $this->state['finalize'] ),
-			'scan'             => $this->state['scan']['roots'] ?? null,
+			// Every top-level entry, which with flat uploads can be hundreds
+			// of thousands: only sent while they are being chosen from.
+			'scan'             => 'connected' === $this->status ? ( $this->state['scan']['roots'] ?? null ) : null,
+			'scan_totals'      => 'scanning' === $this->status ? Scanner::root_totals( $this ) : null,
 			'scanning'         => $this->state['scan']['queue'] ?? array(),
 			'totals'           => $this->state['totals'] ?? null,
 			'progress'         => $this->progress(),
