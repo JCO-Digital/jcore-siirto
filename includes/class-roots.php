@@ -175,13 +175,15 @@ final class Roots {
 	 * Refuses symlinks anywhere below the root, so a link can't be used to
 	 * reach files outside it.
 	 *
-	 * @param string $root One of ALL.
-	 * @param string $rel  Relative path.
+	 * @param string      $root One of ALL.
+	 * @param string      $rel  Relative path.
+	 * @param string|null $base The root's directory as dir() returned it, when
+	 *                          the caller resolves many paths in one root.
 	 *
 	 * @return string|null
 	 */
-	public static function resolve( string $root, string $rel ): ?string {
-		$base = self::dir( $root );
+	public static function resolve( string $root, string $rel, ?string $base = null ): ?string {
+		$base ??= self::dir( $root );
 		if ( null === $base || ! self::valid_relative( $rel ) ) {
 			return null;
 		}

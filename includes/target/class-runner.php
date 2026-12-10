@@ -74,6 +74,11 @@ final class Runner {
 		}
 
 		$job->state['source'] = $hello;
+		$job->state['cipher'] = Crypto::negotiate( array_map( 'strval', (array) ( $hello['ciphers'] ?? array() ) ), ! empty( $hello['sodium'] ) );
+
+		// Offer the choices of the last migration from the same site, so a
+		// migration can be repeated with a new key.
+		$job->state['previous'] = Job::previous( (string) ( $job->state['key']['url'] ?? '' ), $job->id );
 
 		// Count what each root holds before the administrator chooses, unless
 		// files can't be copied anyway.

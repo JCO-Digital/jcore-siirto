@@ -166,6 +166,69 @@ final class Job {
 	}
 
 	/**
+	 * The most recent finished job whose choices can be offered again.
+	 *
+	 * Finished jobs are kept with their choices (state `options`), so a
+	 * migration can be repeated with a new key without choosing everything
+	 * again. Jobs that never got as far as choosing are passed over.
+	 *
+	 * @param string|null $source_url Only jobs from this source, or null for any.
+	 * @param int         $before     Only jobs older than this job ID.
+	 *
+	 * @return array{id: int, created_at: string, outcome: string, source_url: string, options: array<string, mixed>}|null
+	 */
+	public static function previous( ?string $source_url = null, int $before = PHP_INT_MAX ): ?array {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Custom table; must not be cached.
+		$rows = $wpdb->get_results(
+			$wpdb->prepare(
+				'SELECT id, created_at, state FROM %i WHERE status = %s AND id < %d ORDER BY id DESC LIMIT 20',
+				Database::table( 'jobs' ),
+				self::DONE_WITH,
+				$before
+			),
+			ARRAY_A
+		);
+
+		$wanted = null === $source_url ? null : self::normalize_url( $source_url );
+
+		foreach ( is_array( $rows ) ? $rows : array() as $row ) {
+			$state = json_decode( (string) $row['state'], true );
+			if ( ! is_array( $state ) || ! is_array( $state['options'] ?? null ) ) {
+				continue;
+			}
+
+			$url = (string) ( $state['key']['url'] ?? '' );
+			if ( null !== $wanted && self::normalize_url( $url ) !== $wanted ) {
+				continue;
+			}
+
+			return array(
+				'id'         => (int) $row['id'],
+				'created_at' => (string) $row['created_at'],
+				'outcome'    => (string) ( $state['outcome'] ?? '' ),
+				'source_url' => $url,
+				'options'    => $state['options'],
+			);
+		}
+
+		return null;
+	}
+
+	/**
+	 * Reduces a site address to what identifies the site: host and path,
+	 * without the scheme, case or a trailing slash.
+	 *
+	 * @param string $url Address.
+	 *
+	 * @return string
+	 */
+	private static function normalize_url( string $url ): string {
+		return untrailingslashit( strtolower( (string) preg_replace( '#^https?://#i', '', trim( $url ) ) ) );
+	}
+
+	/**
 	 * Builds a job from a database row.
 	 *
 	 * @param array<string, mixed> $row Row.
@@ -248,6 +311,20 @@ final class Job {
 	}
 
 	/**
+	 * The cipher the source seals its responses with, chosen on connect.
+	 *
+	 * Jobs started before ciphers were negotiated have none stored and keep
+	 * the default.
+	 *
+	 * @return string
+	 */
+	public function cipher(): string {
+		$cipher = (string) ( $this->state['cipher'] ?? Crypto::XCHACHA );
+
+		return in_array( $cipher, Crypto::ciphers(), true ) ? $cipher : Crypto::XCHACHA;
+	}
+
+	/**
 	 * Atomically increments and returns the request sequence number.
 	 *
 	 * Persisted before the request is sent, so a request that dies midway
@@ -320,6 +397,7 @@ final class Job {
 			'source_url'       => (string) ( $this->state['key']['url'] ?? '' ),
 			'source'           => $this->state['source'] ?? null,
 			'options'          => $this->state['options'] ?? null,
+			'previous'         => $this->state['previous'] ?? null,
 			'target'           => $this->state['target'] ?? null,
 			'stats'            => $this->state['stats'] ?? array(),
 			'current'          => (string) ( $this->state['current'] ?? '' ),

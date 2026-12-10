@@ -7,6 +7,7 @@
 
 namespace Jcore\Siirto\Target;
 
+use Jcore\Siirto\Crypto;
 use Jcore\Siirto\Replacer;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -32,9 +33,17 @@ final class Db_Importer {
 	private const INSERT_BYTES = MB_IN_BYTES;
 
 	/**
-	 * Target size of one rows response, in bytes.
+	 * Target size of one rows response, in bytes, with a fast cipher and with
+	 * the pure-PHP fallback.
 	 */
-	private const FETCH_BYTES = 2 * MB_IN_BYTES;
+	private const FETCH_BYTES      = 8 * MB_IN_BYTES;
+	private const FETCH_BYTES_SLOW = 2 * MB_IN_BYTES;
+
+	/**
+	 * Most rows asked for at once. The source may send fewer, if it runs an
+	 * older version or is short of memory.
+	 */
+	private const MAX_ROWS = 20000;
 
 	/**
 	 * Replacer for the current job.
@@ -189,7 +198,8 @@ final class Db_Importer {
 		$db['offset']    = 0;
 		$db['pk']        = $schema['pk'] ?? array();
 		$db['columns']   = array();
-		$db['limit']     = max( 1, min( 5000, intdiv( self::FETCH_BYTES, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
+		$fetch           = Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW;
+		$db['limit']     = max( 1, min( self::MAX_ROWS, intdiv( $fetch, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
 
 		foreach ( $schema['columns'] ?? array() as $column ) {
 			$db['columns'][] = array(
@@ -465,10 +475,50 @@ final class Db_Importer {
 			$sql
 		);
 
-		return (string) preg_replace_callback(
+		$sql = (string) preg_replace_callback(
 			'/\bENGINE=([A-Za-z0-9_]+)/',
 			static fn( array $m ): string => in_array( strtolower( $m[1] ), $engines, true ) ? $m[0] : 'ENGINE=InnoDB',
 			$sql
 		);
+
+		return self::strip_table_options( $sql, in_array( 'aria', $engines, true ) );
+	}
+
+	/**
+	 * Removes table options that only some servers understand and that only
+	 * say how the data is stored, never what it is.
+	 *
+	 * - Engine-defined options, which MariaDB prints in backticks, such as
+	 *   `PAGE_COMPRESSED`='ON', `PAGE_COMPRESSION_LEVEL`=6 or `ENCRYPTED`=YES.
+	 *   MySQL rejects them, and a MariaDB target may lack the setup they need.
+	 * - MySQL's ENCRYPTION and COMPRESSION, which MariaDB rejects and which
+	 *   depend on the source's keyring and file system.
+	 * - Aria's PAGE_CHECKSUM and TRANSACTIONAL, when this server has no Aria
+	 *   and the table was moved to InnoDB above.
+	 *
+	 * Only the options after the column list are touched, so column names,
+	 * defaults and comments that happen to contain these words are safe.
+	 *
+	 * @param string $sql  CREATE TABLE statement.
+	 * @param bool   $aria Whether this server has the Aria engine.
+	 *
+	 * @return string
+	 */
+	public static function strip_table_options( string $sql, bool $aria ): string {
+		$end = strrpos( $sql, "\n)" );
+		if ( false === $end ) {
+			return $sql;
+		}
+
+		$value = '(?:\'(?:[^\'\\\\]|\\\\.|\'\')*\'|"(?:[^"\\\\]|\\\\.)*"|[A-Za-z0-9_]+)';
+		$names = array( '`[A-Za-z0-9_]+`', 'ENCRYPTION', 'COMPRESSION' );
+		if ( ! $aria ) {
+			$names[] = 'PAGE_CHECKSUM';
+			$names[] = 'TRANSACTIONAL';
+		}
+
+		$tail = (string) preg_replace( '/\s+(?:' . implode( '|', $names ) . ')\s*=\s*' . $value . '/i', '', substr( $sql, $end ) );
+
+		return substr( $sql, 0, $end ) . $tail;
 	}
 }

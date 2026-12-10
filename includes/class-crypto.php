@@ -16,9 +16,13 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  * A migration key carries a 256-bit secret. Two sub-keys are derived from it:
  * one authenticates the target's requests (HMAC-SHA256), the other encrypts and
- * authenticates the source's responses (XChaCha20-Poly1305). The libsodium
- * functions come from PHP's sodium extension or, failing that, the
- * sodium_compat polyfill bundled with WordPress.
+ * authenticates the source's responses.
+ *
+ * Responses use XChaCha20-Poly1305 or AES-256-GCM, whichever both sites can run
+ * fast (see negotiate()). XChaCha20-Poly1305 comes from PHP's sodium extension
+ * or, failing that, the sodium_compat polyfill bundled with WordPress, which is
+ * pure PHP and only manages a fraction of a megabyte a second. AES-256-GCM
+ * comes from OpenSSL, which nearly every host has, and runs in hardware.
  */
 final class Crypto {
 
@@ -26,6 +30,19 @@ final class Crypto {
 	 * Version tag of the key format and the signature scheme.
 	 */
 	public const VERSION = 'siirto1';
+
+	/**
+	 * Response ciphers. XChaCha20-Poly1305 is the default, which every version
+	 * of the plugin speaks and which `hello` always uses.
+	 */
+	public const XCHACHA = 'xchacha20poly1305';
+	public const AES_GCM = 'aes256gcm';
+
+	/**
+	 * AES-256-GCM nonce and tag lengths, in bytes.
+	 */
+	private const GCM_NONCE = 12;
+	private const GCM_TAG   = 16;
 
 	/**
 	 * Returns a new random secret.
@@ -137,15 +154,75 @@ final class Crypto {
 	}
 
 	/**
+	 * The response ciphers this site can use.
+	 *
+	 * @return string[]
+	 */
+	public static function ciphers(): array {
+		return self::has_gcm() ? array( self::XCHACHA, self::AES_GCM ) : array( self::XCHACHA );
+	}
+
+	/**
+	 * Whether this site runs a cipher at native speed.
+	 *
+	 * @param string $cipher Cipher name.
+	 *
+	 * @return bool
+	 */
+	public static function is_fast( string $cipher ): bool {
+		return self::AES_GCM === $cipher ? self::has_gcm() : extension_loaded( 'sodium' );
+	}
+
+	/**
+	 * Picks the response cipher for a pair of sites: XChaCha20-Poly1305 if both
+	 * have the sodium extension, else AES-256-GCM if both have OpenSSL, else
+	 * XChaCha20-Poly1305 through the polyfill.
+	 *
+	 * @param string[] $theirs       Ciphers the other site can use.
+	 * @param bool     $their_sodium Whether the other site has the sodium extension.
+	 *
+	 * @return string
+	 */
+	public static function negotiate( array $theirs, bool $their_sodium ): string {
+		if ( $their_sodium && extension_loaded( 'sodium' ) ) {
+			return self::XCHACHA;
+		}
+
+		if ( self::has_gcm() && in_array( self::AES_GCM, $theirs, true ) ) {
+			return self::AES_GCM;
+		}
+
+		return self::XCHACHA;
+	}
+
+	/**
 	 * Encrypts a response payload.
 	 *
 	 * @param string $secret    Raw secret.
 	 * @param string $plaintext Payload.
 	 * @param string $context   Associated data binding the payload to its request.
+	 * @param string $cipher    Cipher name.
 	 *
-	 * @return string Nonce followed by ciphertext.
+	 * @return string Nonce followed by ciphertext (and, for AES-256-GCM, the tag).
+	 *
+	 * @throws \RuntimeException If the cipher isn't available here.
 	 */
-	public static function seal( string $secret, string $plaintext, string $context ): string {
+	public static function seal( string $secret, string $plaintext, string $context, string $cipher = self::XCHACHA ): string {
+		if ( self::AES_GCM === $cipher ) {
+			if ( ! self::has_gcm() ) {
+				throw new \RuntimeException( 'AES-256-GCM is not available.' );
+			}
+
+			$nonce  = random_bytes( self::GCM_NONCE );
+			$tag    = '';
+			$sealed = openssl_encrypt( $plaintext, 'aes-256-gcm', self::derive( $secret, 'seal-' . self::AES_GCM ), OPENSSL_RAW_DATA, $nonce, $tag, $context, self::GCM_TAG );
+			if ( false === $sealed ) {
+				throw new \RuntimeException( 'Encryption failed.' );
+			}
+
+			return $nonce . $sealed . $tag;
+		}
+
 		$nonce = random_bytes( SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES );
 
 		return $nonce . sodium_crypto_aead_xchacha20poly1305_ietf_encrypt( $plaintext, $context, $nonce, self::derive( $secret, 'seal' ) );
@@ -157,10 +234,29 @@ final class Crypto {
 	 * @param string $secret  Raw secret.
 	 * @param string $sealed  Output of seal().
 	 * @param string $context Associated data the payload must have been sealed with.
+	 * @param string $cipher  Cipher it was sealed with.
 	 *
 	 * @return string|null Null if the payload was tampered with or sealed for another request.
 	 */
-	public static function open( string $secret, string $sealed, string $context ): ?string {
+	public static function open( string $secret, string $sealed, string $context, string $cipher = self::XCHACHA ): ?string {
+		if ( self::AES_GCM === $cipher ) {
+			if ( ! self::has_gcm() || strlen( $sealed ) < self::GCM_NONCE + self::GCM_TAG ) {
+				return null;
+			}
+
+			$plain = openssl_decrypt(
+				substr( $sealed, self::GCM_NONCE, -self::GCM_TAG ),
+				'aes-256-gcm',
+				self::derive( $secret, 'seal-' . self::AES_GCM ),
+				OPENSSL_RAW_DATA,
+				substr( $sealed, 0, self::GCM_NONCE ),
+				substr( $sealed, -self::GCM_TAG ),
+				$context
+			);
+
+			return false === $plain ? null : $plain;
+		}
+
 		$nonce_length = SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_NPUBBYTES;
 		if ( strlen( $sealed ) < $nonce_length + SODIUM_CRYPTO_AEAD_XCHACHA20POLY1305_IETF_ABYTES ) {
 			return null;
@@ -178,6 +274,19 @@ final class Crypto {
 		}
 
 		return false === $plain ? null : $plain;
+	}
+
+	/**
+	 * Whether OpenSSL offers AES-256-GCM.
+	 *
+	 * @return bool
+	 */
+	private static function has_gcm(): bool {
+		static $has = null;
+
+		$has ??= function_exists( 'openssl_encrypt' ) && in_array( 'aes-256-gcm', openssl_get_cipher_methods(), true );
+
+		return $has;
 	}
 
 	/**

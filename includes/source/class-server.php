@@ -54,6 +54,12 @@ final class Server {
 	private const MAX_READ = 1000;
 
 	/**
+	 * Largest file data response, in bytes. The target asks for less when
+	 * its connection is slow; see File_Importer.
+	 */
+	public const MAX_CHUNK = 32 * MB_IN_BYTES;
+
+	/**
 	 * Seconds a scan or listing request may spend walking the disk.
 	 */
 	private const WALK_SECONDS = 8.0;
@@ -65,9 +71,15 @@ final class Server {
 	public const FEATURES = array( 'scan', 'files', 'deflate' );
 
 	/**
+	 * Extensions of formats that are already compressed, so deflating them
+	 * again costs time and saves nothing.
+	 */
+	private const COMPRESSED = array( 'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'heic', 'mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'mp3', 'm4a', 'aac', 'ogg', 'oga', 'ogv', 'opus', 'flac', 'zip', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'pdf', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'woff', 'woff2', 'jar', 'apk', 'epub' );
+
+	/**
 	 * Most rows returned by one rows request.
 	 */
-	private const MAX_ROWS = 5000;
+	private const MAX_ROWS = 20000;
 
 	/**
 	 * Scope each action needs. `null` means any valid key.
@@ -95,6 +107,13 @@ final class Server {
 	 * @var \WP_REST_Request|null
 	 */
 	private ?\WP_REST_Request $request = null;
+
+	/**
+	 * Whether the last read_files() payload was mostly already-compressed files.
+	 *
+	 * @var bool
+	 */
+	private bool $incompressible = false;
 
 	/**
 	 * Registers the routes, but only while a key might be valid.
@@ -210,6 +229,13 @@ final class Server {
 		$params = is_array( $params ) ? $params : array();
 		$action = (string) $request['action'];
 
+		// The target picks the cipher from what hello reported. Checked before
+		// the action runs, so a request this site can't answer changes nothing.
+		$cipher = (string) ( $params['_cipher'] ?? Crypto::XCHACHA );
+		if ( ! in_array( $cipher, Crypto::ciphers(), true ) ) {
+			return new \WP_Error( 'jcore_siirto_cipher', 'Unsupported cipher.', array( 'status' => 400 ) );
+		}
+
 		try {
 			switch ( $action ) {
 				case 'hello':
@@ -222,7 +248,7 @@ final class Server {
 					$payload = (string) wp_json_encode( $this->list_files( $params ) );
 					break;
 				case 'read':
-					$payload = $this->read_files( $params );
+					$payload = $this->read_files( $params, $cipher );
 					break;
 				case 'schema':
 					$payload = (string) wp_json_encode( $this->schema( (string) ( $params['table'] ?? '' ) ) );
@@ -243,11 +269,16 @@ final class Server {
 		}
 
 		if ( 'deflate' === ( $params['_enc'] ?? '' ) ) {
-			$payload = self::deflate( $payload );
+			$payload = 'read' === $action && $this->incompressible ? 'R' . $payload : self::deflate( $payload );
 		}
 
 		$context = $this->key['id'] . "\n" . (int) $request->get_header( 'x-siirto-seq' ) . "\n" . $request->get_route();
-		$sealed  = Crypto::seal( $this->key['secret'], $payload, $context );
+
+		try {
+			$sealed = Crypto::seal( $this->key['secret'], $payload, $context, $cipher );
+		} catch ( \RuntimeException $e ) {
+			return new \WP_Error( 'jcore_siirto_source_error', $e->getMessage(), array( 'status' => 500 ) );
+		}
 
 		$response = new \WP_REST_Response( $sealed, 200 );
 		$response->header( 'Content-Type', 'application/octet-stream' );
@@ -320,6 +351,7 @@ final class Server {
 			'roots'    => in_array( 'files', $this->key['scopes'], true ) ? $roots : array(),
 			'tables'   => in_array( 'database', $this->key['scopes'], true ) ? self::tables() : array(),
 			'sodium'   => extension_loaded( 'sodium' ),
+			'ciphers'  => Crypto::ciphers(),
 			'features' => self::FEATURES,
 		);
 	}
@@ -438,13 +470,16 @@ final class Server {
 	 * a JSON header, then the bytes the header announces.
 	 *
 	 * @param array<string, mixed> $params `files`: list of `root`, `path`, `offset`, `length`.
+	 * @param string               $cipher Cipher the response will be sealed with.
 	 *
 	 * @return string
 	 */
-	private function read_files( array $params ): string {
-		$budget = min( self::chunk_size(), max( 64 * KB_IN_BYTES, (int) ( $params['max'] ?? PHP_INT_MAX ) ) );
-		$out    = '';
-		$files  = is_array( $params['files'] ?? null ) ? array_slice( $params['files'], 0, self::MAX_READ ) : array();
+	private function read_files( array $params, string $cipher ): string {
+		$budget     = min( self::chunk_size( $cipher ), max( 64 * KB_IN_BYTES, (int) ( $params['max'] ?? PHP_INT_MAX ) ) );
+		$out        = '';
+		$files      = is_array( $params['files'] ?? null ) ? array_slice( $params['files'], 0, self::MAX_READ ) : array();
+		$compressed = 0;
+		$bases      = array();
 
 		foreach ( $files as $file ) {
 			if ( $budget <= 0 ) {
@@ -461,7 +496,9 @@ final class Server {
 			);
 			$data   = '';
 
-			$full = Roots::resolve( $root, $rel );
+			$bases[ $root ] ??= (string) Roots::dir( $root );
+
+			$full = '' === $bases[ $root ] ? null : Roots::resolve( $root, $rel, $bases[ $root ] );
 			if ( '' === $rel || null === $full || ! is_file( $full ) || Roots::is_excluded( $root, $rel, false ) ) {
 				$header['error'] = 'not available';
 			} else {
@@ -493,11 +530,17 @@ final class Server {
 				}
 			}
 
+			if ( in_array( strtolower( pathinfo( $rel, PATHINFO_EXTENSION ) ), self::COMPRESSED, true ) ) {
+				$compressed += strlen( $data );
+			}
+
 			$header['length'] = strlen( $data );
 			$json             = (string) wp_json_encode( $header );
 			$out             .= pack( 'N', strlen( $json ) ) . $json . $data;
 			$budget          -= max( 1, strlen( $data ) );
 		}
+
+		$this->incompressible = $compressed > 0.9 * strlen( $out );
 
 		return $out;
 	}
@@ -546,13 +589,14 @@ final class Server {
 		global $wpdb;
 
 		$table = (string) ( $params['table'] ?? '' );
-		if ( ! isset( self::tables()[ $table ] ) ) {
+		$info  = self::tables()[ $table ] ?? null;
+		if ( null === $info ) {
 			throw new \RuntimeException( 'Table not available.' );
 		}
 
 		$columns = self::columns( $table );
 		$pk      = self::primary_key( $table );
-		$limit   = max( 1, min( self::MAX_ROWS, (int) ( $params['limit'] ?? 500 ) ) );
+		$limit   = max( 1, min( self::MAX_ROWS, self::row_budget( $info['avg_row'] ), (int) ( $params['limit'] ?? 500 ) ) );
 		$offset  = max( 0, (int) ( $params['offset'] ?? 0 ) );
 		$after   = isset( $params['after'] ) ? (string) $params['after'] : null;
 		$keyset  = 1 === count( $pk );
@@ -706,28 +750,49 @@ final class Server {
 	}
 
 	/**
-	 * Most bytes of file data in one response.
+	 * Bytes of memory left under the PHP limit.
 	 *
-	 * A response is held in memory several times over (read, compressed,
-	 * encrypted), so the size follows the memory limit: 8 MB where there is
-	 * room, less on tight hosts. Without the sodium extension it stays at 1 MB,
-	 * as the pure-PHP fallback is much slower.
+	 * @return int A generous figure when there is no limit.
+	 */
+	private static function free_memory(): int {
+		$limit = wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
+
+		return $limit > 0 ? $limit - memory_get_usage() : 1024 * MB_IN_BYTES;
+	}
+
+	/**
+	 * Most rows one rows request can hold in memory.
+	 *
+	 * WordPress keeps every row as an object and again as an array, and the JSON,
+	 * compressed and encrypted copies follow, so a row costs several times its
+	 * size plus a fixed overhead. Half the free memory goes to that.
+	 *
+	 * @param int $avg_row Average row length the table status reports.
 	 *
 	 * @return int
 	 */
-	public static function chunk_size(): int {
-		if ( ! extension_loaded( 'sodium' ) ) {
+	private static function row_budget( int $avg_row ): int {
+		return max( 100, intdiv( intdiv( self::free_memory(), 2 ), 6 * max( 64, $avg_row ) + KB_IN_BYTES ) );
+	}
+
+	/**
+	 * Most bytes of file data in one response.
+	 *
+	 * A response is held in memory several times over (read, compressed,
+	 * encrypted), so the size follows the memory limit: up to MAX_CHUNK where
+	 * there is room, less on tight hosts. With the pure-PHP XChaCha20-Poly1305
+	 * fallback it stays at 1 MB, as that takes seconds per megabyte.
+	 *
+	 * @param string $cipher Cipher the responses are sealed with.
+	 *
+	 * @return int
+	 */
+	public static function chunk_size( string $cipher = Crypto::XCHACHA ): int {
+		if ( ! Crypto::is_fast( $cipher ) ) {
 			return MB_IN_BYTES;
 		}
 
-		$limit = wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
-		if ( $limit <= 0 ) {
-			return 8 * MB_IN_BYTES;
-		}
-
-		$free = $limit - memory_get_usage();
-
-		return (int) max( MB_IN_BYTES, min( 8 * MB_IN_BYTES, intdiv( $free, 6 ) ) );
+		return (int) max( MB_IN_BYTES, min( self::MAX_CHUNK, intdiv( self::free_memory(), 6 ) ) );
 	}
 
 	/**

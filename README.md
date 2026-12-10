@@ -135,9 +135,12 @@ whole target, so both ends are locked down:
 - **Requests** are signed with HMAC-SHA256 over the route, key ID, client ID, a strictly
   increasing sequence number, a timestamp (±5 min) and the body hash. Replays, reordering,
   changed bodies and redirected actions all fail. Redirects are not followed.
-- **Responses** are encrypted and authenticated with XChaCha20-Poly1305 bound to the
-  request (key ID, sequence, route), so they can't be read, altered or swapped in transit,
-  even through a TLS-terminating proxy.
+- **Responses** are encrypted and authenticated with XChaCha20-Poly1305 or AES-256-GCM,
+  bound to the request (key ID, sequence, route), so they can't be read, altered or swapped
+  in transit, even through a TLS-terminating proxy. The target picks the cipher on connect
+  from what both sites run natively: XChaCha20-Poly1305 if both have the sodium extension,
+  else AES-256-GCM through OpenSSL. Only when neither works on both does it fall back to
+  WordPress's pure-PHP sodium_compat, which manages well under 1 MB/s.
 - **HTTPS** is required on the source. `define( 'JCORE_SIIRTO_ALLOW_HTTP', true );`
   lifts this for local development only.
 - **Paths**: every path is relative to a fixed root, validated on both sides (no `..`,

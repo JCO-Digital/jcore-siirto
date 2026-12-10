@@ -50,6 +50,12 @@ final class Client {
 			$params['_enc'] = 'deflate';
 		}
 
+		// Likewise the cipher: hello always uses the default.
+		$cipher = 'hello' === $action ? Crypto::XCHACHA : $this->job->cipher();
+		if ( Crypto::XCHACHA !== $cipher ) {
+			$params['_cipher'] = $cipher;
+		}
+
 		$route = '/' . Server::NAMESPACE . '/' . Server::BASE . '/' . $action;
 		$body  = (string) wp_json_encode( (object) $params );
 		$seq   = $this->job->next_seq();
@@ -91,7 +97,7 @@ final class Client {
 			throw new Remote_Exception( esc_html( sprintf( __( 'The source site answered %1$d: %2$s', 'jcore-siirto' ), $status, $message ) ), (int) $status );
 		}
 
-		$plain = Crypto::open( $key['secret'], $raw, $key['id'] . "\n" . $seq . "\n" . $route );
+		$plain = Crypto::open( $key['secret'], $raw, $key['id'] . "\n" . $seq . "\n" . $route, $cipher );
 		if ( null === $plain ) {
 			throw new Remote_Exception( esc_html__( 'The response from the source site could not be authenticated. It may have been altered in transit.', 'jcore-siirto' ) );
 		}
