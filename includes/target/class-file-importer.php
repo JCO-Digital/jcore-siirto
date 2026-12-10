@@ -206,6 +206,10 @@ final class File_Importer {
 		$max     = max( MB_IN_BYTES, min( $cap, (int) ( $files['chunk'] ?? self::FIRST_READ ) ) );
 		$budget  = $max;
 
+		if ( $files['partial'] > 0 ) {
+			$this->reconcile_partial( $files, $root, $staging );
+		}
+
 		$request = array();
 		$last    = min( count( $files['items'] ), $files['n'] + self::FILES_PER_READ );
 		for ( $i = $files['n']; $i < $last && $budget > 0; $i++ ) {
@@ -290,6 +294,35 @@ final class File_Importer {
 				$files['partial'] = $done;
 				break;
 			}
+		}
+	}
+
+	/**
+	 * Brings a half-copied file back in line with the saved progress.
+	 *
+	 * Progress is saved at the end of each step, but chunks are written as
+	 * they arrive. A step that is cut off in between, say by a timeout or a
+	 * server restart, leaves more on disk than the saved state knows about.
+	 * The extra bytes are cut off, as they are about to be fetched again. A
+	 * file that is shorter than expected or gone is copied again from the
+	 * start.
+	 *
+	 * @param array<string, mixed> $files   File state.
+	 * @param string               $root    Current root.
+	 * @param string               $staging Staging directory.
+	 *
+	 * @return void
+	 */
+	private function reconcile_partial( array &$files, string $root, string $staging ): void {
+		$rel     = (string) $files['items'][ $files['n'] ][0];
+		$partial = (int) $files['partial'];
+		$have    = Staging::size( $staging, $root, $rel );
+
+		if ( null === $have || $have < $partial ) {
+			$this->job->count( 'bytes', -$partial );
+			$files['partial'] = 0;
+		} elseif ( $have > $partial ) {
+			Staging::truncate( $staging, $root, $rel, $partial );
 		}
 	}
 

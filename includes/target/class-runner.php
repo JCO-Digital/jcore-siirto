@@ -205,6 +205,10 @@ final class Runner {
 			return;
 		}
 
+		// Finish the step and save progress even if the browser goes away,
+		// for example when the computer driving the migration goes to sleep.
+		ignore_user_abort( true );
+
 		$started  = microtime( true );
 		$deadline = $started + min( self::STEP_SECONDS, self::budget() );
 		$client   = new Client( $job );
