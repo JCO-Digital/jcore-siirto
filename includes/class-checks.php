@@ -39,8 +39,8 @@ final class Checks {
 			$notices[] = self::notice( 'warning', __( 'JCORE_SIIRTO_ALLOW_HTTP is set. Data is still encrypted, but only use this for local development.', 'jcore-siirto' ) );
 		}
 
-		if ( ! extension_loaded( 'sodium' ) ) {
-			$notices[] = self::notice( 'info', __( 'The PHP sodium extension is missing. Encryption falls back to a slower PHP implementation, so file transfers use smaller chunks.', 'jcore-siirto' ) );
+		if ( ! extension_loaded( 'sodium' ) && ! Crypto::is_fast( Crypto::AES_GCM ) ) {
+			$notices[] = self::notice( 'warning', __( 'Neither the PHP sodium extension nor OpenSSL with AES-256-GCM is available. Encryption falls back to a slow PHP implementation, so file transfers will be much slower.', 'jcore-siirto' ) );
 		}
 
 		return array(

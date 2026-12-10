@@ -311,6 +311,20 @@ final class Job {
 	}
 
 	/**
+	 * The cipher the source seals its responses with, chosen on connect.
+	 *
+	 * Jobs started before ciphers were negotiated have none stored and keep
+	 * the default.
+	 *
+	 * @return string
+	 */
+	public function cipher(): string {
+		$cipher = (string) ( $this->state['cipher'] ?? Crypto::XCHACHA );
+
+		return in_array( $cipher, Crypto::ciphers(), true ) ? $cipher : Crypto::XCHACHA;
+	}
+
+	/**
 	 * Atomically increments and returns the request sequence number.
 	 *
 	 * Persisted before the request is sent, so a request that dies midway

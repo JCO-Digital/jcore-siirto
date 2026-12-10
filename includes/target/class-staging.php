@@ -63,10 +63,17 @@ final class Staging {
 	 * @throws \RuntimeException On an unsafe path or a write failure.
 	 */
 	public static function write( string $staging, string $root, string $rel, int $offset, string $data ): void {
-		$path = self::path( $staging, $root, $rel );
+		static $last_dir = '';
 
-		if ( ! wp_mkdir_p( dirname( $path ) ) ) {
-			throw new \RuntimeException( esc_html( 'Could not create directory for ' . $root . '/' . $rel ) );
+		$path = self::path( $staging, $root, $rel );
+		$dir  = dirname( $path );
+
+		// Files arrive directory by directory, so most share the last one's.
+		if ( $dir !== $last_dir ) {
+			if ( ! wp_mkdir_p( $dir ) ) {
+				throw new \RuntimeException( esc_html( 'Could not create directory for ' . $root . '/' . $rel ) );
+			}
+			$last_dir = $dir;
 		}
 
 		if ( is_link( $path ) || ( $offset > 0 && ( ! is_file( $path ) || filesize( $path ) !== $offset ) ) ) {

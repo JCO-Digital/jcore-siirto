@@ -7,6 +7,7 @@
 
 namespace Jcore\Siirto\Target;
 
+use Jcore\Siirto\Crypto;
 use Jcore\Siirto\Replacer;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -32,9 +33,17 @@ final class Db_Importer {
 	private const INSERT_BYTES = MB_IN_BYTES;
 
 	/**
-	 * Target size of one rows response, in bytes.
+	 * Target size of one rows response, in bytes, with a fast cipher and with
+	 * the pure-PHP fallback.
 	 */
-	private const FETCH_BYTES = 2 * MB_IN_BYTES;
+	private const FETCH_BYTES      = 8 * MB_IN_BYTES;
+	private const FETCH_BYTES_SLOW = 2 * MB_IN_BYTES;
+
+	/**
+	 * Most rows asked for at once. The source may send fewer, if it runs an
+	 * older version or is short of memory.
+	 */
+	private const MAX_ROWS = 20000;
 
 	/**
 	 * Replacer for the current job.
@@ -189,7 +198,8 @@ final class Db_Importer {
 		$db['offset']    = 0;
 		$db['pk']        = $schema['pk'] ?? array();
 		$db['columns']   = array();
-		$db['limit']     = max( 1, min( 5000, intdiv( self::FETCH_BYTES, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
+		$fetch           = Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW;
+		$db['limit']     = max( 1, min( self::MAX_ROWS, intdiv( $fetch, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
 
 		foreach ( $schema['columns'] ?? array() as $column ) {
 			$db['columns'][] = array(

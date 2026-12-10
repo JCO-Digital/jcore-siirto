@@ -93,7 +93,7 @@ export default function ReceiveTab() {
 			apiFetch( { path: `${ PATH }/${ loopAction }`, method: 'POST' } )
 				.then( ( result ) => mounted.current && setData( result ) )
 				.catch( ( e ) => mounted.current && setError( e.message ) );
-		}, 250 );
+		}, 50 );
 		return () => clearTimeout( timer );
 	}, [ data, loopAction, paused, error ] );
 

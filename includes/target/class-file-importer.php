@@ -30,6 +30,19 @@ final class File_Importer {
 	private const FILES_PER_READ = 1000;
 
 	/**
+	 * Seconds one read should take. Reads are sized to it as the transfer
+	 * goes, so a fast connection gets big reads that spread the fixed cost of
+	 * a request, and a slow one gets small reads that keep progress moving and
+	 * stay well inside the HTTP timeout.
+	 */
+	private const READ_SECONDS = 3.0;
+
+	/**
+	 * Size of the first read, before there is a measurement.
+	 */
+	private const FIRST_READ = 8 * MB_IN_BYTES;
+
+	/**
 	 * Roots in which executable files are skipped when the option is on. These
 	 * hold uploaded content, where a PHP file is far more likely a backdoor
 	 * than something the site needs.
@@ -189,7 +202,8 @@ final class File_Importer {
 	private function download( array &$files ): void {
 		$root    = (string) $files['roots'][ $files['i'] ][0];
 		$staging = (string) $this->job->staging_dir();
-		$max     = Server::chunk_size();
+		$cap     = Server::chunk_size( $this->job->cipher() );
+		$max     = max( MB_IN_BYTES, min( $cap, (int) ( $files['chunk'] ?? self::FIRST_READ ) ) );
 		$budget  = $max;
 
 		$request = array();
@@ -208,15 +222,26 @@ final class File_Importer {
 
 		$this->job->state['current'] = $root . '/' . $request[0]['path'];
 
-		$data   = $this->client->call(
+		$started = microtime( true );
+		$data    = $this->client->call(
 			'read',
 			array(
 				'files' => $request,
 				'max'   => $max,
 			)
 		);
-		$pos    = 0;
-		$length = strlen( $data );
+		$elapsed = microtime( true ) - $started;
+		$pos     = 0;
+		$length  = strlen( $data );
+
+		// Only a read that filled its budget says something about the
+		// connection; one cut short by the file count mostly measures overhead.
+		// Grow or shrink at most twofold per read so one odd request can't
+		// swing it far.
+		if ( $length >= 0.75 * $max ) {
+			$ideal          = (int) ( $max * self::READ_SECONDS / max( 0.05, $elapsed ) );
+			$files['chunk'] = max( MB_IN_BYTES, min( $cap, 2 * $max, max( intdiv( $max, 2 ), $ideal ) ) );
+		}
 
 		foreach ( $request as $wanted ) {
 			if ( $pos >= $length ) {
