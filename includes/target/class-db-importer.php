@@ -475,10 +475,50 @@ final class Db_Importer {
 			$sql
 		);
 
-		return (string) preg_replace_callback(
+		$sql = (string) preg_replace_callback(
 			'/\bENGINE=([A-Za-z0-9_]+)/',
 			static fn( array $m ): string => in_array( strtolower( $m[1] ), $engines, true ) ? $m[0] : 'ENGINE=InnoDB',
 			$sql
 		);
+
+		return self::strip_table_options( $sql, in_array( 'aria', $engines, true ) );
+	}
+
+	/**
+	 * Removes table options that only some servers understand and that only
+	 * say how the data is stored, never what it is.
+	 *
+	 * - Engine-defined options, which MariaDB prints in backticks, such as
+	 *   `PAGE_COMPRESSED`='ON', `PAGE_COMPRESSION_LEVEL`=6 or `ENCRYPTED`=YES.
+	 *   MySQL rejects them, and a MariaDB target may lack the setup they need.
+	 * - MySQL's ENCRYPTION and COMPRESSION, which MariaDB rejects and which
+	 *   depend on the source's keyring and file system.
+	 * - Aria's PAGE_CHECKSUM and TRANSACTIONAL, when this server has no Aria
+	 *   and the table was moved to InnoDB above.
+	 *
+	 * Only the options after the column list are touched, so column names,
+	 * defaults and comments that happen to contain these words are safe.
+	 *
+	 * @param string $sql  CREATE TABLE statement.
+	 * @param bool   $aria Whether this server has the Aria engine.
+	 *
+	 * @return string
+	 */
+	public static function strip_table_options( string $sql, bool $aria ): string {
+		$end = strrpos( $sql, "\n)" );
+		if ( false === $end ) {
+			return $sql;
+		}
+
+		$value = '(?:\'(?:[^\'\\\\]|\\\\.|\'\')*\'|"(?:[^"\\\\]|\\\\.)*"|[A-Za-z0-9_]+)';
+		$names = array( '`[A-Za-z0-9_]+`', 'ENCRYPTION', 'COMPRESSION' );
+		if ( ! $aria ) {
+			$names[] = 'PAGE_CHECKSUM';
+			$names[] = 'TRANSACTIONAL';
+		}
+
+		$tail = (string) preg_replace( '/\s+(?:' . implode( '|', $names ) . ')\s*=\s*' . $value . '/i', '', substr( $sql, $end ) );
+
+		return substr( $sql, 0, $end ) . $tail;
 	}
 }
