@@ -4,7 +4,7 @@ Tags: jcore
 Requires at least: 6.7
 Tested up to: 7.2
 Requires PHP: 8.2
-Stable tag: 0.5.0
+Stable tag: 0.5.1
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -47,6 +47,10 @@ The readable source of the built assets is published at https://github.com/JCO-D
 3. Go to Tools → Site migration.
 
 == Changelog ==
+
+= 0.5.1 (2026-12-10) =
+
+* Fix: database - page through tables with binary primary keys correctly
 
 = 0.5.0 (2026-12-10) =
 
