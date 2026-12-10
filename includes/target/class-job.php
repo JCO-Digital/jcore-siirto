@@ -293,6 +293,34 @@ final class Job {
 	}
 
 	/**
+	 * Swaps in a new key for the same source, so a job can go on after its
+	 * key expired. The job keeps its client ID and sequence counter; the
+	 * source binds the new key to the same client ID on first use.
+	 *
+	 * @param array{url: string, id: string, secret: string} $key Decoded key.
+	 *
+	 * @return void
+	 */
+	public function replace_key( array $key ): void {
+		$this->state['key'] = array(
+			'url'    => $key['url'],
+			'id'     => $key['id'],
+			'secret' => Crypto::wrap( $key['secret'] ),
+		);
+	}
+
+	/**
+	 * Whether an address is the same site as this job's source.
+	 *
+	 * @param string $url Address.
+	 *
+	 * @return bool
+	 */
+	public function same_source( string $url ): bool {
+		return self::normalize_url( $url ) === self::normalize_url( (string) ( $this->state['key']['url'] ?? '' ) );
+	}
+
+	/**
 	 * Drops the key secret once it is no longer needed.
 	 *
 	 * @return void

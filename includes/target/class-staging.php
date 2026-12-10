@@ -95,6 +95,44 @@ final class Staging {
 	}
 
 	/**
+	 * Size of a staged file.
+	 *
+	 * @param string $staging Staging directory.
+	 * @param string $root    Root the file belongs to.
+	 * @param string $rel     Path relative to the root.
+	 *
+	 * @return int|null Null if it is missing or not a plain file.
+	 */
+	public static function size( string $staging, string $root, string $rel ): ?int {
+		$path = self::path( $staging, $root, $rel );
+		clearstatcache( true, $path );
+
+		return is_link( $path ) || ! is_file( $path ) ? null : (int) filesize( $path );
+	}
+
+	/**
+	 * Cuts a staged file back to a length.
+	 *
+	 * @param string $staging Staging directory.
+	 * @param string $root    Root the file belongs to.
+	 * @param string $rel     Path relative to the root.
+	 * @param int    $length  Bytes to keep.
+	 *
+	 * @return void
+	 *
+	 * @throws \RuntimeException If the file can't be opened.
+	 */
+	public static function truncate( string $staging, string $root, string $rel, int $length ): void {
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Truncating in place; WP_Filesystem can't.
+		$handle = fopen( self::path( $staging, $root, $rel ), 'r+b' );
+		if ( false === $handle || ! ftruncate( $handle, $length ) ) {
+			throw new \RuntimeException( esc_html( 'Could not repair ' . $root . '/' . $rel ) );
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- See above.
+		fclose( $handle );
+	}
+
+	/**
 	 * Creates a staged directory that has nothing in it on the source.
 	 *
 	 * @param string $staging Staging directory.
