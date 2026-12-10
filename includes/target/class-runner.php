@@ -143,6 +143,28 @@ final class Runner {
 	}
 
 	/**
+	 * Puts a failed job back to work where it stopped. A table that was being
+	 * copied starts again, as its last batch may be partly inserted.
+	 *
+	 * @param Job $job A failed job that hasn't started finalizing.
+	 *
+	 * @return void
+	 *
+	 * @throws \RuntimeException If the table can't be emptied.
+	 */
+	public static function reopen( Job $job ): void {
+		$status = (string) ( $job->state['resume_status'] ?? 'running' );
+
+		if ( 'running' === $status && 'database' === $job->phase ) {
+			Db_Importer::restart_table( $job );
+		}
+
+		$job->status           = $status;
+		$job->error            = '';
+		$job->state['retries'] = 0;
+	}
+
+	/**
 	 * Starts copying with the administrator's choices.
 	 *
 	 * @param Job                  $job     A connected job.
