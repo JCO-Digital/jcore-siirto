@@ -465,7 +465,7 @@ final class Target_Controller extends Controller {
 			return $this->get_status();
 		}
 
-		if ( 'finalizing' === $job->status || ( 'failed' === $job->status && ! empty( $job->state['finalize']['moved'] ) ) || ( 'failed' === $job->status && ! empty( $job->state['finalize']['swapped'] ) ) ) {
+		if ( 'finalizing' === $job->status || ( 'failed' === $job->status && array() !== Finalizer::moves( $job ) ) || ( 'failed' === $job->status && ! empty( $job->state['finalize']['swapped'] ) ) ) {
 			return $this->error( __( 'The migration stopped partway through replacing this site. Roll it back or complete it before cleaning up.', 'jcore-siirto' ), 409 );
 		}
 

@@ -22,10 +22,20 @@ if ( ! defined( 'ABSPATH' ) ) {
  * The irreversible-looking steps, each made reversible.
  *
  * Every live directory or table that gets replaced is renamed aside rather
- * than deleted, and every move is recorded in the job before the next one, so
- * a migration can be rolled back until the administrator cleans up.
+ * than deleted, and every move is recorded before it is made, so a migration
+ * can be rolled back until the administrator cleans up.
  */
 final class Finalizer {
+
+	/**
+	 * File in the staging directory that lists the file moves, one JSON array
+	 * of root, name and whether something was set aside per line.
+	 *
+	 * The moves used to be kept in the job state, saved after each one. A
+	 * site with tens of thousands of entries directly in uploads then wrote
+	 * the whole state that many times and ran out of time.
+	 */
+	private const JOURNAL = '_moves.log';
 
 	/**
 	 * Replaces the live site with the staged copy.
@@ -115,25 +125,33 @@ final class Finalizer {
 			$job->save();
 		}
 
-		$moved = $finalize['moved'] ?? array();
-		while ( array() !== $moved ) {
-			list( $root, $name, $had_backup ) = array_pop( $moved );
-
+		// Newest first. Each move is checked against the disk rather than
+		// assumed done, so a move that was cut off halfway, or a rollback that
+		// is run a second time, does the right thing.
+		foreach ( array_reverse( self::moves( $job ) ) as list( $root, $name, $had_backup ) ) {
 			$live   = Roots::dir( $root ) . '/' . $name;
 			$staged = $staging . '/' . $root . '/' . $name;
 			$backup = $staging . '/_backup/' . $root . '/' . $name;
 
-			if ( ( file_exists( $live ) || is_link( $live ) ) && ! rename( $live, $staged ) ) {
-				throw new \RuntimeException( esc_html( 'Could not move aside ' . $live ) );
+			if ( $had_backup ? ! self::exists( $backup ) : self::exists( $staged ) ) {
+				// Never moved, or already rolled back.
+				continue;
+			}
+
+			if ( self::exists( $live ) ) {
+				wp_mkdir_p( dirname( $staged ) );
+				if ( ! rename( $live, $staged ) ) {
+					throw new \RuntimeException( esc_html( 'Could not move aside ' . $live ) );
+				}
 			}
 
 			if ( $had_backup && ! rename( $backup, $live ) ) {
 				throw new \RuntimeException( esc_html( 'Could not restore ' . $live ) );
 			}
-
-			$job->state['finalize']['moved'] = $moved;
-			$job->save();
 		}
+
+		$job->state['finalize']['moved'] = array();
+		wp_delete_file( $staging . '/' . self::JOURNAL );
 
 		self::flush_caches();
 
@@ -222,7 +240,9 @@ final class Finalizer {
 
 				$to         = $to_base . '/' . $name;
 				$backup     = $staging . '/_backup/' . $root . '/' . $name;
-				$had_backup = file_exists( $to ) || is_link( $to );
+				$had_backup = self::exists( $to );
+
+				self::record( $job, $root, $name, $had_backup );
 
 				if ( $had_backup ) {
 					wp_mkdir_p( dirname( $backup ) );
@@ -237,11 +257,63 @@ final class Finalizer {
 					}
 					throw new \RuntimeException( esc_html( 'Could not move ' . $root . '/' . $name . ' into place.' ) );
 				}
-
-				$job->state['finalize']['moved'][] = array( $root, $name, $had_backup );
-				$job->save();
 			}
 		}
+	}
+
+	/**
+	 * The file moves made so far, oldest first: those an older version kept
+	 * in the job state, then those in the journal.
+	 *
+	 * @param Job $job The job.
+	 *
+	 * @return array<int, array{0: string, 1: string, 2: bool}>
+	 */
+	public static function moves( Job $job ): array {
+		$moves = array_values( (array) ( $job->state['finalize']['moved'] ?? array() ) );
+		$file  = $job->staging_dir() . '/' . self::JOURNAL;
+
+		if ( null !== $job->staging_dir() && is_file( $file ) ) {
+			foreach ( (array) file( $file, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $line ) {
+				$move = json_decode( (string) $line, true );
+				if ( is_array( $move ) && 3 === count( $move ) && in_array( $move[0], Roots::ALL, true ) && Roots::valid_relative( (string) $move[1] ) ) {
+					$moves[] = array( (string) $move[0], (string) $move[1], (bool) $move[2] );
+				}
+			}
+		}
+
+		return $moves;
+	}
+
+	/**
+	 * Notes a file move before it is made.
+	 *
+	 * @param Job    $job        The job.
+	 * @param string $root       Root.
+	 * @param string $name       Top-level entry.
+	 * @param bool   $had_backup Whether a live entry is set aside first.
+	 *
+	 * @return void
+	 *
+	 * @throws \RuntimeException If the journal can't be written; nothing is moved then.
+	 */
+	private static function record( Job $job, string $root, string $name, bool $had_backup ): void {
+		$line = wp_json_encode( array( $root, $name, $had_backup ) ) . "\n";
+
+		if ( false === file_put_contents( $job->staging_dir() . '/' . self::JOURNAL, $line, FILE_APPEND | LOCK_EX ) ) {
+			throw new \RuntimeException( esc_html( 'Could not record the move of ' . $root . '/' . $name ) );
+		}
+	}
+
+	/**
+	 * Whether a path exists, counting a dangling symlink.
+	 *
+	 * @param string $path Path.
+	 *
+	 * @return bool
+	 */
+	private static function exists( string $path ): bool {
+		return file_exists( $path ) || is_link( $path );
 	}
 
 	/**
