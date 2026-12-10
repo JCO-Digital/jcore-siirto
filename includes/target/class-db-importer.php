@@ -115,6 +115,46 @@ final class Db_Importer {
 	}
 
 	/**
+	 * Empties the table being copied and starts it again from its first row.
+	 *
+	 * Called when a stopped migration is resumed. Rows are inserted before the
+	 * position is saved, so a step that failed or was cut off partway through
+	 * a batch can leave rows the saved position doesn't account for, and
+	 * fetching from there would insert them twice.
+	 *
+	 * @param Job $job The job.
+	 *
+	 * @return void
+	 *
+	 * @throws \RuntimeException If the table can't be emptied.
+	 */
+	public static function restart_table( Job $job ): void {
+		global $wpdb;
+
+		$db = &$job->state['db'];
+		if ( empty( $db['started'] ) || ! isset( $db['tables'][ $db['i'] ] ) ) {
+			return;
+		}
+
+		$temp = self::temp_name( $job, (string) $db['tables'][ $db['i'] ] );
+
+		// Only ever a table this job created.
+		if ( ! in_array( $temp, (array) ( $db['created'] ?? array() ), true ) ) {
+			return;
+		}
+
+		if ( false === $wpdb->query( $wpdb->prepare( 'TRUNCATE TABLE %i', $temp ) ) ) {
+			throw new \RuntimeException( esc_html( 'Could not empty ' . $temp . ': ' . $wpdb->last_error ) );
+		}
+
+		$job->count( 'rows', 0 - (int) ( $db['copied'] ?? 0 ) );
+
+		$db['after']  = null;
+		$db['offset'] = 0;
+		$db['copied'] = 0;
+	}
+
+	/**
 	 * Does one unit of work: create a table, or copy one batch of rows.
 	 *
 	 * @return bool Whether there is more to do.
@@ -196,6 +236,7 @@ final class Db_Importer {
 		$db['started']   = true;
 		$db['after']     = null;
 		$db['offset']    = 0;
+		$db['copied']    = 0;
 		$db['pk']        = $schema['pk'] ?? array();
 		$db['columns']   = array();
 		$fetch           = Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW;
@@ -277,13 +318,14 @@ final class Db_Importer {
 
 		$this->job->count( 'rows', count( $rows ) );
 
+		$db['copied'] = (int) ( $db['copied'] ?? 0 ) + count( $rows );
 		$db['after']  = $result['after'] ?? null;
 		$db['offset'] = (int) ( $result['offset'] ?? 0 );
 
 		if ( ! empty( $result['done'] ) ) {
 			++$db['i'];
 			$db['started'] = false;
-			unset( $db['after'], $db['offset'], $db['pk'], $db['columns'], $db['limit'] );
+			unset( $db['after'], $db['offset'], $db['copied'], $db['pk'], $db['columns'], $db['limit'] );
 		}
 	}
 

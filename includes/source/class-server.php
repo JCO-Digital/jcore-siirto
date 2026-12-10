@@ -598,8 +598,28 @@ final class Server {
 		$pk      = self::primary_key( $table );
 		$limit   = max( 1, min( self::MAX_ROWS, self::row_budget( $info['avg_row'] ), (int) ( $params['limit'] ?? 500 ) ) );
 		$offset  = max( 0, (int) ( $params['offset'] ?? 0 ) );
-		$after   = isset( $params['after'] ) ? (string) $params['after'] : null;
 		$keyset  = 1 === count( $pk );
+
+		$binary = array();
+		foreach ( $columns as $index => $column ) {
+			$binary[ $index ] = (bool) preg_match( '/blob|binary|bit\b|geometry|point|polygon|linestring/i', $column['type'] );
+		}
+
+		$pk_index  = $keyset ? array_search( $pk[0], array_column( $columns, 'name' ), true ) : false;
+		$pk_binary = false !== $pk_index && $binary[ $pk_index ];
+
+		// The last key of the previous page. Binary keys travel base64-encoded,
+		// like binary values, as JSON can't carry their bytes.
+		$after = $params['after'] ?? null;
+		if ( is_array( $after ) ) {
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- Binary key from JSON.
+			$after = base64_decode( (string) ( $after['b'] ?? '' ), true );
+			if ( false === $after ) {
+				throw new \RuntimeException( 'Invalid page position.' );
+			}
+		} elseif ( null !== $after ) {
+			$after = (string) $after;
+		}
 
 		$where = array( '1=1' );
 		$args  = array( $table );
@@ -618,9 +638,11 @@ final class Server {
 		}
 
 		if ( $keyset && null !== $after ) {
-			$where[] = '%i > %s';
+			// Compare binary keys as bytes; a string literal would be read in
+			// the connection's character set.
+			$where[] = $pk_binary ? '%i > UNHEX(%s)' : '%i > %s';
 			$args[]  = $pk[0];
-			$args[]  = $after;
+			$args[]  = $pk_binary ? bin2hex( $after ) : $after;
 		}
 
 		$sql = 'SELECT * FROM %i WHERE ' . implode( ' AND ', $where );
@@ -644,13 +666,7 @@ final class Server {
 			throw new \RuntimeException( esc_html( 'Query failed: ' . $wpdb->last_error ) );
 		}
 
-		$binary = array();
-		foreach ( $columns as $index => $column ) {
-			$binary[ $index ] = (bool) preg_match( '/blob|binary|bit\b|geometry|point|polygon|linestring/i', $column['type'] );
-		}
-
-		$pk_index = $keyset ? array_search( $pk[0], array_column( $columns, 'name' ), true ) : false;
-		$last     = null;
+		$last = null;
 
 		foreach ( $rows as $r => $row ) {
 			if ( false !== $pk_index ) {
@@ -663,6 +679,11 @@ final class Server {
 					$rows[ $r ][ $c ] = array( 'b' => base64_encode( $value ) );
 				}
 			}
+		}
+
+		if ( null !== $last && ( $pk_binary || 1 !== preg_match( '//u', $last ) ) ) {
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- Binary key in JSON.
+			$last = array( 'b' => base64_encode( $last ) );
 		}
 
 		return array(

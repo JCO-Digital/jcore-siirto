@@ -299,10 +299,20 @@ final class Target_Controller extends Controller {
 			return $this->error( __( 'There is nothing to resume.', 'jcore-siirto' ), 409 );
 		}
 
-		$job->status           = (string) ( $job->state['resume_status'] ?? 'running' );
-		$job->error            = '';
-		$job->state['retries'] = 0;
+		if ( ! Runner::lock() ) {
+			return $this->error( __( 'The migration is busy in another tab. Try again in a moment.', 'jcore-siirto' ), 409 );
+		}
+
+		try {
+			Runner::reopen( $job );
+		} catch ( \RuntimeException $e ) {
+			Runner::unlock();
+
+			return $this->error( $e->getMessage() );
+		}
+
 		$job->save();
+		Runner::unlock();
 
 		return $this->get_status();
 	}
@@ -340,16 +350,16 @@ final class Target_Controller extends Controller {
 
 		try {
 			Runner::rekey( $job, $key );
+
+			if ( 'failed' === $job->status ) {
+				Runner::reopen( $job );
+			}
 		} catch ( \RuntimeException $e ) {
 			Runner::unlock();
 
 			return $this->error( $e->getMessage() );
 		}
 
-		if ( 'failed' === $job->status ) {
-			$job->status           = (string) ( $job->state['resume_status'] ?? 'running' );
-			$job->state['retries'] = 0;
-		}
 		$job->error = '';
 		$job->save();
 		Runner::unlock();
