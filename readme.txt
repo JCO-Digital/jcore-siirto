@@ -4,7 +4,7 @@ Tags: jcore
 Requires at least: 6.7
 Tested up to: 7.2
 Requires PHP: 8.2
-Stable tag: 0.4.0
+Stable tag: 0.5.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -47,6 +47,11 @@ The readable source of the built assets is published at https://github.com/JCO-D
 3. Go to Tools → Site migration.
 
 == Changelog ==
+
+= 0.5.0 (2026-12-10) =
+
+* Feature: target - continue a stopped migration with a new key, retry when offline
+* Fix: target - repair a half-copied file instead of stopping when resuming
 
 = 0.4.0 (2026-12-10) =
 
