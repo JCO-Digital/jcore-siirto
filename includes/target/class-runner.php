@@ -32,6 +32,11 @@ final class Runner {
 	private const MAX_RETRIES = 5;
 
 	/**
+	 * Most unticked names of a root sent to the source in full.
+	 */
+	private const SEND_SKIP = 1000;
+
+	/**
 	 * Seconds one step keeps working before it reports back, so the progress
 	 * shown in the browser moves every few seconds. A unit of work already
 	 * under way finishes first, so steps run somewhat longer than this.
@@ -234,7 +239,17 @@ final class Runner {
 
 		if ( array() !== $roots ) {
 			$job->state['staging'] = Staging::create();
-			File_Importer::init( $job, $roots, $skip );
+			// A long skip list goes to the source with every listing request.
+			// Then only the folders are sent, which spare the source a walk;
+			// the target leaves out the files itself.
+			$send = array();
+			foreach ( $skip as $root => $names ) {
+				$send[ $root ] = count( $names ) <= self::SEND_SKIP
+					? $names
+					: array_values( array_filter( $names, static fn( string $name ): bool => ! empty( $scanned[ $root ][ $name ][2] ) ) );
+			}
+
+			File_Importer::init( $job, $roots, $send );
 		}
 
 		$tables = array();
@@ -254,6 +269,11 @@ final class Runner {
 			$job->state['totals']['rows']     = (int) ( $job->state['totals']['rows'] ?? 0 ) + (int) ( $source['tables'][ $table ]['rows'] ?? 0 );
 			$job->state['totals']['db_bytes'] = (int) ( $job->state['totals']['db_bytes'] ?? 0 ) + (int) ( $source['tables'][ $table ]['bytes'] ?? 0 );
 		}
+
+		// The scan lists every top-level entry, which with flat uploads can be
+		// hundreds of thousands. Nothing needs it once the choice is made, and
+		// the state is loaded and saved on every step.
+		unset( $job->state['scan'], $job->state['previous'] );
 
 		$job->status = 'running';
 		$job->phase  = array() !== $roots ? 'files' : 'database';

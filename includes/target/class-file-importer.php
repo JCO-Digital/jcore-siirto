@@ -71,15 +71,17 @@ final class File_Importer {
 	 * Prepares the copy of the selected roots.
 	 *
 	 * @param Job                     $job   The job.
-	 * @param string[]                $roots Roots to copy.
-	 * @param array<string, string[]> $skip  Top-level names to leave out, per root.
+	 * @param string[]                $roots Roots to copy. What to leave out of each
+	 *                                       is read from the options; see skip().
+	 * @param array<string, string[]> $send  Top-level names the source leaves out,
+	 *                                       per root: all of those, or a part.
 	 *
 	 * @return void
 	 */
-	public static function init( Job $job, array $roots, array $skip ): void {
+	public static function init( Job $job, array $roots, array $send ): void {
 		$job->state['files'] = array(
 			'roots'   => array_map(
-				static fn( string $root ): array => array( $root, array_values( $skip[ $root ] ?? array() ) ),
+				static fn( string $root ): array => array( $root, array_values( $send[ $root ] ?? array() ) ),
 				array_values( $roots )
 			),
 			'i'       => 0,
@@ -89,6 +91,18 @@ final class File_Importer {
 			'n'       => 0,
 			'partial' => 0,
 		);
+	}
+
+	/**
+	 * Top-level names of a root left out. Read from the options, which hold
+	 * the only copy: the list can have hundreds of thousands of names.
+	 *
+	 * @param string $root Root.
+	 *
+	 * @return string[]
+	 */
+	private function skip( string $root ): array {
+		return array_map( 'strval', (array) ( $this->job->state['options']['skip'][ $root ] ?? array() ) );
 	}
 
 	/**
@@ -132,7 +146,9 @@ final class File_Importer {
 	 * @return void
 	 */
 	private function list_page( array &$files ): void {
-		list( $root, $skip ) = $files['roots'][ $files['i'] ];
+		$root = (string) $files['roots'][ $files['i'] ][0];
+		$send = (array) ( $files['roots'][ $files['i'] ][1] ?? array() );
+		$skip = $this->skip( $root );
 
 		$this->job->state['current'] = $root . ( array() === $files['cursor'] ? '' : '/' . implode( '/', $files['cursor'] ) );
 
@@ -141,7 +157,7 @@ final class File_Importer {
 			array(
 				'root'   => $root,
 				'cursor' => $files['cursor'],
-				'skip'   => $skip,
+				'skip'   => $send,
 			)
 		);
 
@@ -150,6 +166,7 @@ final class File_Importer {
 		$staging    = (string) $this->job->staging_dir();
 		$items      = array();
 		$reuse_base = $this->reuse_base( $files, $root, $staging );
+		$left_out   = array_flip( $skip );
 
 		foreach ( (array) ( $page['files'] ?? array() ) as $entry ) {
 			$rel  = (string) ( $entry[0] ?? '' );
@@ -164,8 +181,9 @@ final class File_Importer {
 				continue;
 			}
 
-			// The source leaves these out already, and the scan never counted them.
-			if ( in_array( $top, $skip, true ) || Roots::is_excluded( $root, $rel, $dir ) ) {
+			// Unticked: the scan didn't count them. The source leaves out at
+			// least the folders among them, and all of them when there are few.
+			if ( isset( $left_out[ $top ] ) || Roots::is_excluded( $root, $rel, $dir ) ) {
 				continue;
 			}
 

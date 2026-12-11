@@ -88,6 +88,29 @@ final class Scanner {
 	}
 
 	/**
+	 * Files and bytes found so far in each scanned root.
+	 *
+	 * @param Job $job The job.
+	 *
+	 * @return array<string, array{0: int, 1: int}> Root => [files, bytes].
+	 */
+	public static function root_totals( Job $job ): array {
+		$totals = array();
+
+		foreach ( $job->state['scan']['roots'] ?? array() as $root => $entries ) {
+			$files = 0;
+			$bytes = 0;
+			foreach ( $entries as $entry ) {
+				$files += (int) $entry[0];
+				$bytes += (int) $entry[1];
+			}
+			$totals[ $root ] = array( $files, $bytes );
+		}
+
+		return $totals;
+	}
+
+	/**
 	 * Totals for what the administrator selected.
 	 *
 	 * @param Job                     $job   The job.
@@ -103,8 +126,10 @@ final class Scanner {
 		);
 
 		foreach ( $roots as $root ) {
+			$skipped = array_flip( $skip[ $root ] ?? array() );
+
 			foreach ( $job->state['scan']['roots'][ $root ] ?? array() as $name => $entry ) {
-				if ( ! in_array( (string) $name, $skip[ $root ] ?? array(), true ) ) {
+				if ( ! isset( $skipped[ $name ] ) ) {
 					$totals['files'] += (int) $entry[0];
 					$totals['bytes'] += (int) $entry[1];
 				}

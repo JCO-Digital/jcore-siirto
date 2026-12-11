@@ -165,13 +165,17 @@ final class Target_Controller extends Controller {
 	 * @return \WP_REST_Response
 	 */
 	public function get_status( $request = null ): \WP_REST_Response {
-		$job = Job::current();
+		$job  = Job::current();
+		$last = null === $job ? Job::previous() : null;
+		if ( null !== $last ) {
+			$last['options'] = Job::brief( $last['options'] );
+		}
 
 		return rest_ensure_response(
 			array(
 				'checks'      => Checks::target(),
 				'job'         => $job?->summary(),
-				'last'        => null === $job ? Job::previous() : null,
+				'last'        => $last,
 				'log'         => Log::recent( 'target', 50 ),
 				'site'        => array(
 					'home'   => home_url(),

@@ -46,6 +46,13 @@ final class Walker {
 	public array $skipped = array();
 
 	/**
+	 * Top-level names to leave out, as keys.
+	 *
+	 * @var array<string, int>
+	 */
+	private array $skip_top;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param string   $root     One of Roots::ALL.
@@ -55,10 +62,12 @@ final class Walker {
 	 */
 	public function __construct(
 		private string $root,
-		private array $skip_top,
+		array $skip_top,
 		private float $deadline,
 		private int $limit
 	) {
+		// A flat uploads folder can have a great many names unticked.
+		$this->skip_top = array_flip( array_map( 'strval', $skip_top ) );
 	}
 
 	/**
@@ -127,7 +136,7 @@ final class Walker {
 
 			$rel = '' === $rel_dir ? $name : $rel_dir . '/' . $name;
 
-			if ( '' === $rel_dir && in_array( $name, $this->skip_top, true ) ) {
+			if ( '' === $rel_dir && isset( $this->skip_top[ $name ] ) ) {
 				continue;
 			}
 
