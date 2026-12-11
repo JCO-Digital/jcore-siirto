@@ -243,7 +243,7 @@ final class File_Importer {
 		$root     = (string) $files['roots'][ $files['i'] ][0];
 		$staging  = (string) $this->job->staging_dir();
 		$parallel = $this->parallel();
-		$cap      = Server::chunk_size( $this->job->cipher(), $parallel );
+		$cap      = max( MB_IN_BYTES, Server::chunk_size( $this->job->cipher(), $parallel ) >> Runner::throttle( $this->job ) );
 		$max      = max( MB_IN_BYTES, min( $cap, (int) ( $files['chunk'] ?? self::FIRST_READ ) ) );
 
 		if ( $files['partial'] > 0 ) {
@@ -317,7 +317,10 @@ final class File_Importer {
 		 *
 		 * @param int $parallel Reads at once, 1 to 16.
 		 */
-		return max( 1, min( 16, (int) apply_filters( 'jcore_siirto_parallel_reads', self::PARALLEL ) ) );
+		$parallel = max( 1, min( 16, (int) apply_filters( 'jcore_siirto_parallel_reads', self::PARALLEL ) ) );
+
+		// Fewer at once after a step ran out of memory or time.
+		return max( 1, $parallel >> Runner::throttle( $this->job ) );
 	}
 
 	/**

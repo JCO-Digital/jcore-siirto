@@ -239,7 +239,7 @@ final class Db_Importer {
 		$db['copied']    = 0;
 		$db['pk']        = $schema['pk'] ?? array();
 		$db['columns']   = array();
-		$fetch           = Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW;
+		$fetch           = ( Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW ) >> Runner::throttle( $this->job );
 		$db['limit']     = max( 1, min( self::MAX_ROWS, intdiv( $fetch, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
 
 		foreach ( $schema['columns'] ?? array() as $column ) {

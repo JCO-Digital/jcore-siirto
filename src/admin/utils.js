@@ -1,6 +1,24 @@
 import { __, _n, sprintf } from '@wordpress/i18n';
 
 /**
+ * The text of an API error. WordPress answers a request that hit a PHP fatal
+ * error with an HTML message, which would otherwise show its tags.
+ *
+ * @param {Object} e Error from apiFetch.
+ * @return {string} Plain text.
+ */
+export function errorText( e ) {
+	const message = String( e?.message ?? e ?? '' );
+	if ( ! message.includes( '<' ) ) {
+		return message;
+	}
+	return (
+		new window.DOMParser().parseFromString( message, 'text/html' ).body
+			.textContent || message
+	);
+}
+
+/**
  * Formats a byte count for people.
  *
  * @param {number} bytes Byte count.

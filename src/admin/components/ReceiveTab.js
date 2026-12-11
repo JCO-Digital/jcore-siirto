@@ -23,6 +23,7 @@ import { __, _n, sprintf } from '@wordpress/i18n';
 import Notices from './Notices';
 import LogTable from './LogTable';
 import {
+	errorText,
 	formatBytes,
 	formatDate,
 	formatDuration,
@@ -44,6 +45,13 @@ const OPT_IN_ROOTS = [ 'root', 'vendor' ];
  */
 const PAGE = 100;
 
+/**
+ * Steps in a row that may end in a PHP fatal error before the loop stops. The
+ * server records each such error on the job and lowers the load, and stops the
+ * job itself after a few; this only guards against a crash it couldn't record.
+ */
+const MAX_CRASHES = 8;
+
 const EMPTY = [];
 const EMPTY_SET = new Set();
 
@@ -64,6 +72,7 @@ export default function ReceiveTab() {
 	const [ loggedOut, setLoggedOut ] = useState( false );
 	const [ offline, setOffline ] = useState( 0 );
 	const mounted = useRef( true );
+	const crashes = useRef( 0 );
 
 	const call = ( action, body = {} ) => {
 		setBusy( true );
@@ -81,7 +90,7 @@ export default function ReceiveTab() {
 			} )
 			.catch( ( e ) => {
 				if ( mounted.current ) {
-					setError( e.message );
+					setError( errorText( e ) );
 				}
 				throw e;
 			} )
@@ -92,7 +101,7 @@ export default function ReceiveTab() {
 		mounted.current = true;
 		apiFetch( { path: PATH } )
 			.then( setData )
-			.catch( ( e ) => setError( e.message ) );
+			.catch( ( e ) => setError( errorText( e ) ) );
 		return () => {
 			mounted.current = false;
 		};
@@ -117,6 +126,7 @@ export default function ReceiveTab() {
 			apiFetch( { path: `${ PATH }/${ loopAction }`, method: 'POST' } )
 				.then( ( result ) => {
 					if ( mounted.current ) {
+						crashes.current = 0;
 						setOffline( 0 );
 						setData( result );
 					}
@@ -127,8 +137,26 @@ export default function ReceiveTab() {
 					}
 					if ( e?.code === 'fetch_error' ) {
 						setOffline( ( n ) => n + 1 );
+					} else if (
+						e?.code === 'internal_server_error' &&
+						crashes.current < MAX_CRASHES
+					) {
+						// The step hit a PHP fatal error, such as running out of
+						// memory. The server noted it on the job and lowered the
+						// load; read where things stand and carry on.
+						crashes.current++;
+						apiFetch( { path: PATH } )
+							.then(
+								( result ) =>
+									mounted.current && setData( result )
+							)
+							.catch(
+								( e2 ) =>
+									mounted.current &&
+									setError( errorText( e2 ) )
+							);
 					} else {
-						setError( e.message );
+						setError( errorText( e ) );
 					}
 				} );
 		}, delay );
