@@ -62,7 +62,12 @@ final class Client {
 			throw new Remote_Exception( esc_html( $response->get_error_message() ) );
 		}
 
-		return $this->open_response( $request, (int) wp_remote_retrieve_response_code( $response ), (string) wp_remote_retrieve_body( $response ) );
+		$status = (int) wp_remote_retrieve_response_code( $response );
+		$body   = (string) wp_remote_retrieve_body( $response );
+		unset( $response );
+		self::collect_garbage();
+
+		return $this->open_response( $request, $status, $body );
 	}
 
 	/**
@@ -129,6 +134,7 @@ final class Client {
 				'useragent'        => 'WordPress/' . get_bloginfo( 'version' ) . '; ' . home_url( '/' ),
 			)
 		);
+		self::collect_garbage();
 
 		$results = array();
 		foreach ( $prepared as $i => $request ) {
@@ -151,6 +157,22 @@ final class Client {
 		}
 
 		return $results;
+	}
+
+	/**
+	 * Frees what the HTTP library leaves behind after a request.
+	 *
+	 * Its cURL transport ties each request object and its handle together in
+	 * a reference cycle, and the object keeps copies of the response body.
+	 * Plain reference counting never frees those, and PHP's cycle collector
+	 * only runs after thousands of such cycles, not a few large ones. Without
+	 * this, every batch of reads left about twice its size behind, and a
+	 * 128 MB site ran out of memory on the second batch of a step.
+	 *
+	 * @return void
+	 */
+	private static function collect_garbage(): void {
+		gc_collect_cycles();
 	}
 
 	/**
