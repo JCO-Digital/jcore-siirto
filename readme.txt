@@ -4,7 +4,7 @@ Tags: jcore
 Requires at least: 6.7
 Tested up to: 7.2
 Requires PHP: 8.2
-Stable tag: 0.7.1
+Stable tag: 0.8.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -49,6 +49,12 @@ The readable source of the built assets is published at https://github.com/JCO-D
 3. Go to Tools → Site migration.
 
 == Changelog ==
+
+= 0.8.0 (2026-12-12) =
+
+* Feature: record PHP fatal errors during a step and carry on with less load
+* Fix: retry a table whose step was cut off right after creating it
+* Fix: free each response's leftovers so steps don't run out of memory
 
 = 0.7.1 (2026-12-11) =
 
