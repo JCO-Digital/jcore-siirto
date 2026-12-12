@@ -220,9 +220,26 @@ final class Db_Importer {
 		$schema = $this->client->json( 'schema', array( 'table' => $table ) );
 		$temp   = self::temp_name( $this->job, $table );
 
-		// Never drop or reuse a table this job didn't create.
+		// Never drop or reuse a table this job didn't create. One it did
+		// create, but whose copy hadn't started when progress was last saved,
+		// was left by a step that was cut off: it starts again.
+		$ours = in_array( $temp, (array) ( $db['created'] ?? array() ), true );
 		if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $temp ) ) ) ) {
-			throw new \RuntimeException( esc_html( 'Temporary table ' . $temp . ' already exists.' ) );
+			if ( ! $ours ) {
+				throw new \RuntimeException( esc_html( 'Temporary table ' . $temp . ' already exists.' ) );
+			}
+
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange -- This job's own temporary table.
+			if ( false === $wpdb->query( $wpdb->prepare( 'DROP TABLE %i', $temp ) ) ) {
+				throw new \RuntimeException( esc_html( 'Could not replace ' . $temp . ': ' . $wpdb->last_error ) );
+			}
+		}
+
+		// Claim the table before creating it, and save that, so a step cut
+		// off after this point leaves a table the job knows is its own.
+		if ( ! $ours ) {
+			$db['created'][] = $temp;
+			$this->job->save();
 		}
 
 		$create = $this->rewrite_create( (string) ( $schema['create'] ?? '' ), $table, $temp );
@@ -232,15 +249,14 @@ final class Db_Importer {
 			throw new \RuntimeException( esc_html( 'Could not create ' . $temp . ': ' . $wpdb->last_error ) );
 		}
 
-		$db['created'][] = $temp;
-		$db['started']   = true;
-		$db['after']     = null;
-		$db['offset']    = 0;
-		$db['copied']    = 0;
-		$db['pk']        = $schema['pk'] ?? array();
-		$db['columns']   = array();
-		$fetch           = ( Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW ) >> Runner::throttle( $this->job );
-		$db['limit']     = max( 1, min( self::MAX_ROWS, intdiv( $fetch, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
+		$db['started'] = true;
+		$db['after']   = null;
+		$db['offset']  = 0;
+		$db['copied']  = 0;
+		$db['pk']      = $schema['pk'] ?? array();
+		$db['columns'] = array();
+		$fetch         = ( Crypto::is_fast( $this->job->cipher() ) ? self::FETCH_BYTES : self::FETCH_BYTES_SLOW ) >> Runner::throttle( $this->job );
+		$db['limit']   = max( 1, min( self::MAX_ROWS, intdiv( $fetch, max( 1, (int) ( $schema['avg_row'] ?? 0 ) ) ) ) );
 
 		foreach ( $schema['columns'] ?? array() as $column ) {
 			$db['columns'][] = array(
