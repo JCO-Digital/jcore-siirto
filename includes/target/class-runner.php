@@ -32,6 +32,26 @@ final class Runner {
 	private const MAX_RETRIES = 5;
 
 	/**
+	 * Consecutive steps cut off by a PHP fatal error before the job stops.
+	 * Each one lowers the load (see throttle()), so the last tries run with
+	 * single, small reads.
+	 */
+	private const MAX_FATALS = 6;
+
+	/**
+	 * Highest throttle level: reads and row batches at 1/16 of normal.
+	 */
+	private const MAX_THROTTLE = 4;
+
+	/**
+	 * ID of the job a step is advancing, for the shutdown handler; 0 when no
+	 * step is under way.
+	 *
+	 * @var int
+	 */
+	private static int $stepping = 0;
+
+	/**
 	 * Most unticked names of a root sent to the source in full.
 	 */
 	private const SEND_SKIP = 1000;
@@ -167,6 +187,7 @@ final class Runner {
 		$job->status           = $status;
 		$job->error            = '';
 		$job->state['retries'] = 0;
+		$job->state['fatals']  = 0;
 	}
 
 	/**
@@ -303,6 +324,8 @@ final class Runner {
 		$deadline = $started + min( self::STEP_SECONDS, self::budget() );
 		$client   = new Client( $job );
 
+		self::watch( $job );
+
 		try {
 			while ( $status === $job->status && microtime( true ) < $deadline ) {
 				if ( 'scanning' === $status ) {
@@ -322,6 +345,7 @@ final class Runner {
 				}
 
 				$job->state['retries'] = 0;
+				$job->state['fatals']  = 0;
 				$job->error            = '';
 			}
 		} catch ( Remote_Exception $e ) {
@@ -340,8 +364,142 @@ final class Runner {
 			$job->state['stats']['seconds'] = (float) ( $job->state['stats']['seconds'] ?? 0 ) + microtime( true ) - $started;
 		}
 
+		self::$stepping = 0;
 		$job->save();
 		self::unlock();
+	}
+
+	/**
+	 * How far the load of each step is lowered after PHP fatal errors: reads
+	 * in parallel and bytes per read are divided by 2 to this power.
+	 *
+	 * @param Job $job The job.
+	 *
+	 * @return int 0 to MAX_THROTTLE.
+	 */
+	public static function throttle( Job $job ): int {
+		return max( 0, min( self::MAX_THROTTLE, (int) ( $job->state['throttle'] ?? 0 ) ) );
+	}
+
+	/**
+	 * Arranges for a PHP fatal error during the step to be recorded.
+	 *
+	 * A fatal error, such as running out of memory or time, can't be caught,
+	 * and without this the request ends with WordPress's generic "critical
+	 * error" page while the job looks untouched. Then nobody learns what went
+	 * wrong, and the next step fails the same way.
+	 *
+	 * @param Job $job The job being advanced.
+	 *
+	 * @return void
+	 */
+	private static function watch( Job $job ): void {
+		static $registered = false;
+
+		self::$stepping = $job->id;
+
+		if ( ! $registered ) {
+			$registered = true;
+			register_shutdown_function( array( self::class, 'on_shutdown' ) );
+		}
+	}
+
+	/**
+	 * Shutdown handler: if a step was cut off by a fatal error, records the
+	 * error and lowers the load so the next step can get through.
+	 *
+	 * @internal Public only so PHP can call it.
+	 *
+	 * @return void
+	 */
+	public static function on_shutdown(): void {
+		$id = self::$stepping;
+		if ( 0 === $id ) {
+			return;
+		}
+		self::$stepping = 0;
+
+		$error = error_get_last();
+		if ( null === $error || ! in_array( $error['type'], array( E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_PARSE ), true ) ) {
+			return;
+		}
+
+		// Room to finish: the error may have been running out of either.
+		// phpcs:disable WordPress.PHP.NoSilencedErrors.Discouraged, Squiz.PHP.DiscouragedFunctions.Discouraged, WordPress.PHP.IniSet.memory_limit_Disallowed -- Best effort.
+		$limit = wp_convert_hr_to_bytes( (string) ini_get( 'memory_limit' ) );
+		if ( $limit > 0 ) {
+			@ini_set( 'memory_limit', (string) ( $limit + 64 * MB_IN_BYTES ) );
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 30 );
+		}
+		// phpcs:enable
+
+		try {
+			// The job as last saved, not as the step left it in memory: that
+			// is consistent, and the step's unsaved work is done again.
+			$job = Job::find( $id );
+			if ( null === $job || ! in_array( $job->status, array( 'scanning', 'running' ), true ) ) {
+				self::unlock();
+				return;
+			}
+
+			$message = sprintf( 'PHP fatal error: %s (%s:%d)', self::first_line( (string) $error['message'] ), self::short_path( (string) $error['file'] ), (int) $error['line'] );
+
+			$job->state['fatals']   = (int) ( $job->state['fatals'] ?? 0 ) + 1;
+			$job->state['throttle'] = min( self::MAX_THROTTLE, self::throttle( $job ) + 1 );
+			$job->error             = $message;
+
+			Log::add( 'target', 'fatal', $message . ' Lowering the load to 1/' . ( 2 ** $job->state['throttle'] ) . '.' );
+
+			if ( 'running' === $job->status && 'database' === $job->phase ) {
+				// Rows of the batch, and of earlier batches of this step, may
+				// already be in the table; the table starts again with
+				// smaller batches.
+				$db = &$job->state['db'];
+				if ( isset( $db['limit'] ) ) {
+					$db['limit'] = max( 1, intdiv( (int) $db['limit'], 2 ) );
+				}
+				unset( $db );
+				Db_Importer::restart_table( $job );
+			}
+
+			if ( $job->state['fatals'] >= self::MAX_FATALS ) {
+				self::fail( $job, $job->status, $message );
+			}
+
+			$job->save();
+		} catch ( \Throwable $e ) {
+			// Nothing more can be done in a dying request.
+			unset( $e );
+		}
+
+		self::unlock();
+	}
+
+	/**
+	 * First line of an error message; PHP appends a stack trace to uncaught ones.
+	 *
+	 * @param string $message Message.
+	 *
+	 * @return string
+	 */
+	private static function first_line( string $message ): string {
+		return substr( explode( "\n", $message, 2 )[0], 0, 500 );
+	}
+
+	/**
+	 * Path relative to the WordPress root, to keep messages short.
+	 *
+	 * @param string $file Absolute path.
+	 *
+	 * @return string
+	 */
+	private static function short_path( string $file ): string {
+		$root = wp_normalize_path( ABSPATH );
+		$file = wp_normalize_path( $file );
+
+		return str_starts_with( $file, $root ) ? substr( $file, strlen( $root ) ) : $file;
 	}
 
 	/**
